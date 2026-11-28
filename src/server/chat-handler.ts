@@ -58,8 +58,9 @@ import { persistTurn, triggerExtraction, TurnPersistenceError } from "./turn-ser
 import { hasProbeDone, hasUnresolvedQuestion, pendingPluginQuestionOf, pluginQuestionCallsOf, questionCallsOf } from "../core/native-messages.ts";
 import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { composeInstructions } from "../agent/teacher-agent.ts";
-import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight } from "./compaction.ts";
+import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight, type CompactionDeps } from "./compaction.ts";
 import { captureRequests, lastRequestOf } from "./last-request.ts";
+import { cancelCacheIdle, scheduleCacheIdle, type CacheIdleHost } from "./cache-idle.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
 import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
 import { emit } from "../core/events.ts";
@@ -174,6 +175,55 @@ function resolveEngine(role: ModelRole): PiEngine | undefined {
 function retentionForSlot(slot: ModelSlotName) {
 	return () => stores.settingsStore.readSettings()?.models?.[slot]?.cacheRetention;
 }
+
+/** The compaction dependencies of the settle kick, read fresh, or null when
+ *  the conversation no longer resolves, may not run in the background, or
+ *  its engine cannot be built. Idle compaction builds from the same. */
+function settleCompactionDeps(chatId: string): CompactionDeps | null {
+	const fresh = effectiveSettings();
+	const spec = resolveConversationSpec(stores.chatStore.getChat(chatId)?.settings, fresh.models.strong);
+	if (!spec || !connectionBackgroundAllowed(spec.provider)) return null;
+	let kickEngine: PiEngine;
+	let kickTextEngine: PiEngine;
+	try {
+		kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong"));
+		kickTextEngine = piEngineForSpec(spec, true, undefined, () => "none");
+	} catch { return null; }
+	const kickModelId = `${kickEngine.model.provider}:${kickEngine.model.id}`;
+	const freshRecord = stores.chatStore.getChat(chatId);
+	if (!freshRecord) return null;
+	return {
+		chatStore: stores.chatStore,
+		engine: kickEngine,
+		textSummaryEngine: kickTextEngine,
+		cacheRetention: retentionForSlot("strong"),
+		lastRequest: () => lastRequestOf(chatId),
+		canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
+		modelId: kickModelId,
+		kind: freshRecord.kind === "practice" ? "practice" : hasProbeDone(freshRecord.messages) ? "teach" : "probe",
+		includeReasoning: fresh.compaction.includeReasoning,
+		thresholdTokens: effectiveThresholdTokens(
+			fresh.compaction?.thresholdTokens,
+			catalogContextLimits().get(kickModelId),
+		),
+		systemPromptTokens: Math.ceil(composeInstructions(freshRecord.kind === "practice" ? "practice" : "teacher").length / 4),
+	};
+}
+
+/** The idle cache policy's production host: the conversation resolved and
+ *  its engine built as the settle kick does, settings read fresh. */
+const cacheIdleHost: CacheIdleHost = {
+	chatStore: stores.chatStore,
+	conversationSpec: (chatId) => {
+		const record = stores.chatStore.getChat(chatId);
+		return record ? resolveConversationSpec(record.settings, effectiveSettings().models.strong) : null;
+	},
+	backgroundAllowed: connectionBackgroundAllowed,
+	engineFor: (spec) => piEngineForSpec(spec, true, undefined, retentionForSlot("strong")),
+	cacheRetention: retentionForSlot("strong"),
+	settings: effectiveSettings,
+	compactionDeps: settleCompactionDeps,
+};
 
 setJobRespawn((jobId) => void jobRunner.runJob(jobId));
 // The learner-filesystem policy (file-access wave): every tool registry is
@@ -386,6 +436,9 @@ export async function handleChatInput(
 	};
 	const sideBudgetError = () => new Error(SIDE_CONTEXT_BUDGET_ERROR);
 	const beforeCompaction = record.messages;
+	// The input is accepted: an idle cache timer or a refresh in flight must
+	// not overlap this turn or its compaction gate.
+	cancelCacheIdle(chatId);
 	await ensureCompacted(
 		{
 			chatStore: stores.chatStore,
@@ -938,36 +991,10 @@ export async function handleChatInput(
 				// tests (the extraction precedent — scripted chats are
 				// fixtures; the service itself is pinned directly).
 				if (process.env.NODE_ENV !== "test" && !pendingSideBudgetError && (!requestCycle || requestCycle.dispatched))
-					kickCompaction(() => {
-						const fresh = effectiveSettings();
-						const spec = resolveConversationSpec(stores.chatStore.getChat(chatId)?.settings, fresh.models.strong);
-						if (!spec || !connectionBackgroundAllowed(spec.provider)) return null;
-						let kickEngine: PiEngine;
-						let kickTextEngine: PiEngine;
-						try {
-							kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong"));
-							kickTextEngine = piEngineForSpec(spec, true, undefined, () => "none");
-						} catch { return null; }
-						const kickModelId = `${kickEngine.model.provider}:${kickEngine.model.id}`;
-						const freshRecord = stores.chatStore.getChat(chatId);
-						if (!freshRecord) return null;
-						return {
-							chatStore: stores.chatStore,
-							engine: kickEngine,
-							textSummaryEngine: kickTextEngine,
-							cacheRetention: retentionForSlot("strong"),
-							lastRequest: () => lastRequestOf(chatId),
-							canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
-							modelId: kickModelId,
-							kind: freshRecord.kind === "practice" ? "practice" : hasProbeDone(freshRecord.messages) ? "teach" : "probe",
-							includeReasoning: fresh.compaction.includeReasoning,
-							thresholdTokens: effectiveThresholdTokens(
-								fresh.compaction?.thresholdTokens,
-								catalogContextLimits().get(kickModelId),
-							),
-							systemPromptTokens: Math.ceil(composeInstructions(freshRecord.kind === "practice" ? "practice" : "teacher").length / 4),
-						};
-					}, chatId);
+					kickCompaction(() => settleCompactionDeps(chatId), chatId);
+				// THE IDLE CACHE POLICY (cache-idle.ts): time the warm-or-compact
+				// check for just before the captured request's cache entry expires.
+				scheduleCacheIdle(chatId, cacheIdleHost);
 			},
 		});
 		// The turn is now a live background object: register it so any view

@@ -27,6 +27,18 @@
 import { subscribe, type ServerEvent } from "../core/events.ts";
 import { onServerShutdown } from "./shutdown.ts";
 
+// Route handlers can load separate module instances, so the count of open
+// subscriptions lives on globalThis.
+const g = globalThis as typeof globalThis & { __lhEventWindows?: { open: number } };
+function windows(): { open: number } {
+	return (g.__lhEventWindows ??= { open: 0 });
+}
+
+/** The number of open /api/events subscriptions: one per open window. */
+export function connectedWindows(): number {
+	return windows().open;
+}
+
 /** One window's subscription as an SSE Response. */
 export function eventsResponse(signal?: AbortSignal): Response {
 	const encoder = new TextEncoder();
@@ -37,10 +49,15 @@ export function eventsResponse(signal?: AbortSignal): Response {
 			let heartbeat: ReturnType<typeof setInterval> | undefined;
 			let unsubscribe: (() => void) | undefined;
 			let detachShutdown: (() => void) | undefined;
+			let counted = false;
 
 			const stop = () => {
 				if (closed) return;
 				closed = true;
+				if (counted) {
+					counted = false;
+					windows().open--;
+				}
 				detachShutdown?.();
 				signal?.removeEventListener("abort", finish);
 				unsubscribe?.();
@@ -56,6 +73,10 @@ export function eventsResponse(signal?: AbortSignal): Response {
 			detachShutdown = onServerShutdown(finish);
 			if (closed) return;
 			signal?.addEventListener("abort", finish, { once: true });
+			// Counted once it is open; stop() uncounts it on close, abort,
+			// a failed write or shutdown.
+			windows().open++;
+			counted = true;
 			// Enqueue is the ONLY place the socket can reject us (the reader
 			// died) — any failure routes through stop() so the listener and
 			// the heartbeat never outlive the connection.

@@ -9,15 +9,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { spawnSync } from "node:child_process";
 import { emit, subscribe, type ServerEvent } from "../src/core/events.ts";
-import { eventsResponse } from "../src/server/events-stream.ts";
+import { connectedWindows, eventsResponse } from "../src/server/events-stream.ts";
 
 it("shutdown closes every notification stream across module instances and clears their timers", () => {
 	const source = new URL("../src/server/events-stream.ts", import.meta.url).href;
 	const events = new URL("../src/core/events.ts", import.meta.url).href;
 	const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
 		import assert from 'node:assert/strict';
-		const { eventsResponse } = await import(${JSON.stringify(source)});
-		const { eventsResponse: anotherModule } = await import(${JSON.stringify(source + "?second-instance")});
+		const { eventsResponse, connectedWindows } = await import(${JSON.stringify(source)});
+		const { eventsResponse: anotherModule, connectedWindows: anotherCount } = await import(${JSON.stringify(source + "?second-instance")});
 		const { emit } = await import(${JSON.stringify(events)});
 		const listeners = process.listenerCount('SIGTERM');
 		const timers = process.getActiveResourcesInfo().filter(x => x === 'Timeout').length;
@@ -25,14 +25,18 @@ it("shutdown closes every notification stream across module instances and clears
 		const b = anotherModule().body.getReader();
 		const cancelled = eventsResponse().body.getReader();
 		await cancelled.cancel();
+		assert.equal(connectedWindows(), 2, 'both module instances count the same open windows');
+		assert.equal(anotherCount(), 2);
 		assert.equal(process.listenerCount('SIGTERM'), listeners + 1);
 		process.emit('SIGTERM');
 		assert.equal((await a.read()).done, true);
 		assert.equal((await b.read()).done, true);
+		assert.equal(connectedWindows(), 0, 'shutdown closes every window');
 		emit('chats-changed', {});
 		assert.equal(globalThis.__lhEventBus.size, 0);
 		process.emit('SIGINT');
 		assert.equal((await eventsResponse().body.getReader().read()).done, true);
+		assert.equal(connectedWindows(), 0, 'a window opened after shutdown is never counted');
 		assert.equal(process.getActiveResourcesInfo().filter(x => x === 'Timeout').length, timers);
 	`], { encoding: "utf8", timeout: 10_000 });
 	assert.equal(child.status, 0, child.stderr || String(child.error));
@@ -106,6 +110,24 @@ function decode(chunk: Uint8Array): string {
 }
 
 describe("eventsResponse (the SSE seam)", () => {
+	it("connectedWindows counts open subscriptions across close and abort", async () => {
+		const base = connectedWindows();
+		const closed = eventsResponse().body!.getReader();
+		const abort = new AbortController();
+		const aborted = eventsResponse(abort.signal).body!.getReader();
+		assert.equal(connectedWindows(), base + 2);
+		await closed.cancel();
+		assert.equal(connectedWindows(), base + 1, "a closed window is uncounted");
+		await closed.cancel();
+		assert.equal(connectedWindows(), base + 1, "once");
+		abort.abort();
+		assert.equal(connectedWindows(), base, "an aborted request is uncounted");
+		eventsResponse(abort.signal);
+		assert.equal(connectedWindows(), base, "a request aborted before it opened is never counted");
+		await aborted.cancel();
+		assert.equal(connectedWindows(), base);
+	});
+
 	it("request cancellation closes its stream and releases the subscription", async () => {
 		const abort = new AbortController();
 		const response = eventsResponse(abort.signal);
