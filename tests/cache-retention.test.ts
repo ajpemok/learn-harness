@@ -116,9 +116,12 @@ test("explicit native preferences win over environment; resetting to default res
 });
 
 test("real conversation wiring inherits live Strong retention without changing the chat's own model", async () => {
-	const id = "cache-chat-fixture";
+	// The capture keeps only the direct Anthropic route, so the fixture
+	// stands in for the built-in Anthropic provider until the test ends.
+	const id = "anthropic";
+	const builtin = piModels().getProvider(id)!;
 	const faux = createFauxCore({});
-	const entry = { ...faux.getModel(), provider: id, id: "chat-model", promptCache: { short: 300, long: 3_600 } };
+	const entry = { ...faux.getModel(), provider: id, api: "anthropic-messages", id: "chat-model", promptCache: { short: 300, long: 3_600 } };
 	const seen: Array<{ model: string; options: SimpleStreamOptions }> = [];
 	const stream: StreamFunction = (m, c, options) => {
 		seen.push({ model: m.id, options: options ?? {} });
@@ -156,7 +159,7 @@ test("real conversation wiring inherits live Strong retention without changing t
 	const system = captured.context.messages[0] as { role: string; sections?: Record<string, string> };
 	assert.equal(system.role, "system");
 	assert.equal(system.sections?.learnHarnessWriting, undefined);
-	piModels().deleteProvider(id);
+	piModels().setProvider(builtin);
 });
 
 test("slot source passes native values unchanged; freshness and in-flight snapshot apply to built-in AND custom dispatch", async () => {
