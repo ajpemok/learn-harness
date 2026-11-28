@@ -979,6 +979,14 @@ export function AgentSection({
 						onChange={(includeReasoning) => onCompactionChange({ ...compaction, includeReasoning })}
 					/>
 				</SettingsRow>
+				<SettingsRow label="Reuse Prompt Cache for Compaction Summaries">
+					<Toggle
+						label="Reuse Prompt Cache for Compaction Summaries"
+						testid="toggle-prefix-summary"
+						checked={resolvedCompaction.prefixSummary}
+						onChange={(prefixSummary) => onCompactionChange({ ...compaction, prefixSummary })}
+					/>
+				</SettingsRow>
 				<SettingsRow label="Keep Prompt Cache Warm While Idle">
 					<Toggle
 						label="Keep Prompt Cache Warm While Idle"

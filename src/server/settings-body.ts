@@ -433,7 +433,9 @@ export function parseModelsSettingsBody(body: unknown): SettingsBodyResult<Model
  *  thresholdTokens must be a number at or above the floor (the floor is
  *  anti-churn: each compaction keeps a ~20k-token recent tail, so a
  *  smaller threshold would re-summarize the tail it just wrote). Absent =
- *  factory default 150k at resolution. idleCompaction (boolean, default
+ *  factory default 150k at resolution. prefixSummary (boolean, default
+ *  off) sends a size-triggered compaction's summary on the cached prefix.
+ *  idleCompaction (boolean, default
  *  off) and idleThresholdTokens (same floor, default 80k) control
  *  compaction of an idle session before its prompt cache expires.
  *  Replace-whole, like every section. */
@@ -446,6 +448,12 @@ export function parseCompactionSettingsBody(body: unknown): SettingsBodyResult<C
 			return { ok: false, error: "includeReasoning must be true or false" };
 		}
 		settings.includeReasoning = raw.includeReasoning;
+	}
+	if (raw.prefixSummary !== undefined) {
+		if (typeof raw.prefixSummary !== "boolean") {
+			return { ok: false, error: "prefixSummary must be true or false" };
+		}
+		settings.prefixSummary = raw.prefixSummary;
 	}
 	if (raw.thresholdTokens !== undefined) {
 		if (typeof raw.thresholdTokens !== "number" || !Number.isFinite(raw.thresholdTokens)) {

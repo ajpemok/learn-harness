@@ -513,6 +513,11 @@ export interface CompactionSettings {
 	/** Use saved output usage for replayable same-model Responses reasoning.
 	 *  Absent = false: preserve the original readable-content heuristic. */
 	includeReasoning?: boolean;
+	/** Send a size-triggered compaction's summary request on the
+	 *  conversation's cached prefix when it is eligible. Absent = false: the
+	 *  turn-start gate and the settle kick always use the text summary call.
+	 *  Idle compaction uses the cached prefix regardless. */
+	prefixSummary?: boolean;
 	/** Summarise an idle session through the cached prefix shortly before
 	 *  its prompt cache entry expires. Absent = false. */
 	idleCompaction?: boolean;
@@ -603,7 +608,7 @@ export const FACTORY_SETTINGS: FactorySettings = {
 		mdRendering: { headingWeight: 900, boldColor: null, italicColor: null },
 	},
 	graph: { enabled: true, rendering: true, extractionChunkTokens: 4096 },
-	compaction: { thresholdTokens: 150_000, includeReasoning: false, idleCompaction: false, idleThresholdTokens: 80_000 },
+	compaction: { thresholdTokens: 150_000, includeReasoning: false, prefixSummary: false, idleCompaction: false, idleThresholdTokens: 80_000 },
 	cacheWarming: { enabled: false, windowMinutes: 30 },
 };
 
@@ -902,6 +907,8 @@ function sanitizeCompaction(raw: Record<string, unknown>): CompactionSettings {
 	const out: CompactionSettings = {};
 	const includeReasoning = boolOrDrop(raw.includeReasoning);
 	if (includeReasoning !== undefined) out.includeReasoning = includeReasoning;
+	const prefixSummary = boolOrDrop(raw.prefixSummary);
+	if (prefixSummary !== undefined) out.prefixSummary = prefixSummary;
 	const rawTokens = raw.thresholdTokens;
 	if (typeof rawTokens === "number" && Number.isFinite(rawTokens) && rawTokens > 0) {
 		out.thresholdTokens = Math.max(COMPACTION_THRESHOLD_FLOOR, Math.floor(rawTokens));

@@ -251,6 +251,7 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 		compaction: {
 			thresholdTokens: record?.compaction?.thresholdTokens ?? FACTORY_SETTINGS.compaction.thresholdTokens,
 			includeReasoning: record?.compaction?.includeReasoning ?? FACTORY_SETTINGS.compaction.includeReasoning,
+			prefixSummary: record?.compaction?.prefixSummary ?? FACTORY_SETTINGS.compaction.prefixSummary,
 			idleCompaction: record?.compaction?.idleCompaction ?? FACTORY_SETTINGS.compaction.idleCompaction,
 			idleThresholdTokens: record?.compaction?.idleThresholdTokens ?? FACTORY_SETTINGS.compaction.idleThresholdTokens,
 		},
