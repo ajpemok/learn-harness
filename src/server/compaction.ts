@@ -33,7 +33,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	evaluateCacheWarming,
-	getPromptCacheTtlMs,
+	isCacheWarmingReplayable,
 	normalizeContext,
 	type Api,
 	type AssistantMessage,
@@ -53,6 +53,7 @@ import {
 	newCompactionMarker,
 	planTreeToText,
 	serializeForSummary,
+	SUMMARY_HEADINGS,
 	toLlmMessages,
 	type CompactionDetails,
 	type ChatRecord,
@@ -63,7 +64,6 @@ import { emit } from "../core/events.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
-import { usageWasAdmitted } from "../agent/subscription-request-cycle.ts";
 import { clearLastRequest, type LastRequest } from "./last-request.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 
@@ -140,10 +140,10 @@ export interface CompactionDeps {
 	/** The same model with cache retention "none". It sends the text
 	 *  summary request. */
 	textSummaryEngine: PiEngine;
-	/** The cache retention reader `engine` applies; it sets the cache
-	 *  lifetime the prefix path checks. Absent = Pi's default retention. */
+	/** The cache retention reader `engine` applies. The prefix path runs
+	 *  only when it returns the retention the captured request used. */
 	cacheRetention?: () => CacheRetention | undefined;
-	/** The chat's last captured conversation request (last-request.ts). */
+	/** The chat's published conversation request (last-request.ts). */
 	lastRequest?: () => LastRequest | undefined;
 	/** Clock for the cache lifetime check (tests); default Date.now. */
 	now?: () => number;
@@ -176,62 +176,83 @@ export interface CompactionDeps {
 /** The prefix path needs this much of the cache lifetime left. */
 const PREFIX_CACHE_MARGIN_MS = 10_000;
 
-/** Options the agent loop passes to its stream function that belong to the
- *  running turn rather than to the provider request. The replay drops them;
- *  every other option, including reasoning, session id and identity, is
- *  sent unchanged. */
-const TURN_ONLY_OPTION_KEYS = [
-	"signal",
-	"model",
-	"convertToLlm",
-	"transformContext",
-	"getApiKey",
-	"getSteeringMessages",
-	"getFollowUpMessages",
-	"toolExecution",
-	"beforeToolCall",
-	"afterToolCall",
-	"finishTurn",
-	"prepareRequest",
-	"prepareNextTurn",
-] as const;
+/** The most content blocks the replay may add after the captured request.
+ * Anthropic finds an earlier cache entry by looking back about 20 block
+ * positions from a cache breakpoint. The replay moves the message breakpoint
+ * from the end of the captured request to the instruction, so the captured
+ * request's end must sit within that lookback. The count covers the
+ * projected messages from the last assistant message onward plus the
+ * instruction; 12 leaves room for blocks the provider conversion adds. */
+export const PREFIX_SUFFIX_BLOCK_LIMIT = 12;
 
-function replayOptions(options: LastRequest["options"]): LastRequest["options"] {
-	if (!options) return undefined;
-	const kept: Record<string, unknown> = { ...options };
-	for (const key of TURN_ONLY_OPTION_KEYS) delete kept[key];
-	return kept as LastRequest["options"];
+/** Deep equality over JSON data. A property whose value is undefined counts
+ * as absent, because the saved record is read back from JSON. */
+function sameData(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+	if (Array.isArray(a) !== Array.isArray(b)) return false;
+	if (Array.isArray(a)) {
+		const other = b as unknown[];
+		return a.length === other.length && a.every((value, i) => sameData(value, other[i]));
+	}
+	const left = a as Record<string, unknown>;
+	const right = b as Record<string, unknown>;
+	const definedKeys = (value: Record<string, unknown>) => Object.keys(value).filter((key) => value[key] !== undefined);
+	const leftKeys = definedKeys(left);
+	if (leftKeys.length !== definedKeys(right).length) return false;
+	return leftKeys.every((key) => right[key] !== undefined && sameData(left[key], right[key]));
+}
+
+/** Is the saved assistant message the captured request's reply? The record
+ * stores the reply the agent received, and toLlmMessages strips only the
+ * app's id and annotation fields from it. So the content blocks (text,
+ * thinking with its signature, tool calls with their ids), the stop reason
+ * and the response identity (response id, start timestamp, api, provider,
+ * model) must all match. */
+function isCapturedReply(saved: AssistantMessage, reply: AssistantMessage): boolean {
+	return (
+		saved.stopReason === reply.stopReason &&
+		saved.responseId === reply.responseId &&
+		saved.timestamp === reply.timestamp &&
+		saved.api === reply.api &&
+		saved.provider === reply.provider &&
+		saved.model === reply.model &&
+		sameData(saved.content, reply.content)
+	);
+}
+
+/** Content blocks in a message; string content is one block. */
+function blockCount(message: Message): number {
+	return typeof message.content === "string" ? 1 : message.content.length;
 }
 
 /** Build the prefix summary request, or return null when the text path
- *  must run instead. The prefix path needs a captured request from the
- *  same model whose cache entry has at least ten seconds of its lifetime
- *  left, known prices, and a captured message list that matches the saved
- *  record (see the structural guard below). */
+ * must run instead. Every numbered condition must hold. */
 function prefixSummaryRequest(
 	deps: CompactionDeps,
 	messages: readonly LhMessage[],
 	tokensBefore: number,
 	instruction: string,
+	now: number,
 ): PrefixSummaryRequest | null {
+	// 1. A published capture from the session's current model.
 	const captured = deps.lastRequest?.();
 	if (!captured || captured.modelId !== deps.modelId) return null;
-	// The engine adds its cache retention to the options it receives, so the
-	// captured options lack it. Add it back to read the entry's lifetime.
-	const retention = deps.cacheRetention?.();
-	const sentOptions = retention === undefined ? captured.options : { ...captured.options, cacheRetention: retention };
-	const ttl = getPromptCacheTtlMs(captured.model, sentOptions);
-	const now = (deps.now ?? Date.now)();
-	if (ttl === undefined || now - captured.dispatchedAt >= ttl - PREFIX_CACHE_MARGIN_MS) return null;
+	// 2. The engine would apply the retention the captured request used.
+	if (deps.cacheRetention?.() !== captured.retention) return null;
+	// 3. The engine would apply the thinking level the captured request used.
+	const level = deps.engine.level;
+	if (level !== captured.level) return null;
+	// 4. Pi says a replay with the options the engine would send leaves the
+	// cache entry usable. The engine sends no reasoning when the level is off.
+	const reasoning = level === "off" ? undefined : level;
+	if (!isCacheWarmingReplayable(captured.model, { ...captured.options, reasoning })) return null;
+	// 5. More than ten seconds of the cache lifetime remain.
+	if (now >= captured.expiresAt - PREFIX_CACHE_MARGIN_MS) return null;
+	// 6. Pi has prices for the model.
 	if (!evaluateCacheWarming(captured.model, tokensBefore, "idle").economicsAvailable) return null;
 
-	// STRUCTURAL GUARD. The record never stores the agent's leading system
-	// message, and the captured request is the one whose reply is the
-	// record's last assistant message. So, after its leading system message,
-	// the captured list must have one message per projected message before
-	// that assistant message, with the same roles. Anything else (a retry
-	// that hid failed messages, a refused side entry, a later edit) means the
-	// record and the cached prefix have diverged.
+	// 7. The record's last projected assistant message is the captured reply.
 	const projection = toLlmMessages(messages as readonly AgentMessage[]);
 	let lastAssistant = -1;
 	for (let i = projection.length - 1; i >= 0; i--) {
@@ -241,21 +262,45 @@ function prefixSummaryRequest(
 		}
 	}
 	if (lastAssistant === -1) return null;
+	if (!isCapturedReply(projection[lastAssistant] as AssistantMessage, captured.reply)) return null;
+	// 8. After its leading system message, the captured request equals the
+	// projection before that reply, message for message. The record never
+	// stores the agent's leading system message.
 	const sent = captured.context.messages;
 	const conversation = sent[0]?.role === "system" ? sent.slice(1) : sent;
 	if (conversation.length !== lastAssistant) return null;
-	if (conversation.some((message, i) => message.role !== projection[i]!.role)) return null;
+	if (!conversation.every((message, i) => sameData(message, projection[i]))) return null;
+	// 9. The provider can still find the captured entry from the new
+	// breakpoint on the instruction.
+	const suffix = projection.slice(lastAssistant);
+	if (suffix.reduce((count, message) => count + blockCount(message), 1) > PREFIX_SUFFIX_BLOCK_LIMIT) return null;
 
 	const instructionMessage: Message = { role: "user", content: [{ type: "text", text: instruction }], timestamp: now };
 	return {
 		model: captured.model,
-		context: normalizeContext({ messages: [...sent, ...projection.slice(lastAssistant), instructionMessage] }),
-		options: replayOptions(captured.options),
+		context: normalizeContext({ messages: [...sent, ...suffix, instructionMessage] }),
+		options: captured.options,
 	};
 }
 
-/** The summary in a prefix reply, or null when the reply is unusable: a
- *  tool call, empty text, or an error, abort or output-limit stop. */
+/** Does the text hold every summary heading on its own line, in order, each
+ * followed by non-blank content before the next heading or the end? */
+function hasSummarySections(text: string): boolean {
+	const lines = text.split("\n");
+	let next = 0;
+	for (const [index, heading] of SUMMARY_HEADINGS.entries()) {
+		const at = lines.findIndex((line, i) => i >= next && line.trimEnd() === heading);
+		if (at === -1) return false;
+		// The previous section needs content between its heading and this one.
+		if (index > 0 && !lines.slice(next, at).some((line) => line.trim())) return false;
+		next = at + 1;
+	}
+	return lines.slice(next).some((line) => line.trim());
+}
+
+/** The summary in a prefix reply, or null when the reply is unusable: an
+ * error, abort or output-limit stop, a tool call, or text without the four
+ * section headings in order, each followed by content. */
 function prefixSummaryText(reply: AssistantMessage): string | null {
 	if (reply.stopReason === "error" || reply.stopReason === "aborted" || reply.stopReason === "length") return null;
 	if (reply.content.some((block) => block.type === "toolCall")) return null;
@@ -263,7 +308,12 @@ function prefixSummaryText(reply: AssistantMessage): string | null {
 		.filter((block): block is { type: "text"; text: string } => block.type === "text")
 		.map((block) => block.text)
 		.join("");
-	return text.trim() ? text : null;
+	return hasSummarySections(text) ? text : null;
+}
+
+/** Does the usage report any token count above zero? */
+function reportsTokens(usage: Usage | undefined): boolean {
+	return !!usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0);
 }
 
 // ─── the registry (module-global on globalThis, jobs.ts's pattern) ─────────
@@ -387,8 +437,12 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		// One usage entry per billed call, in call order.
 		const billed: Usage[] = [];
 		let summary: string | null = null;
-		const request = prefixSummaryRequest(deps, messages, tokensBefore, buildPrefixCompactionInstruction({ planTreeText, kind: deps.kind }));
+		const now = (deps.now ?? Date.now)();
+		const request = prefixSummaryRequest(deps, messages, tokensBefore, buildPrefixCompactionInstruction({ planTreeText, kind: deps.kind }), now);
 		if (request) {
+			// One attempt per capture: whatever the outcome, a later compaction
+			// cannot send the same request again.
+			clearLastRequest(chatId);
 			let reply: AssistantMessage | null = null;
 			try {
 				reply = await (deps.summarizePrefix ?? streamPrefixSummary)(request, deps.engine);
@@ -396,9 +450,10 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 				console.warn(`[chat ${chatId}] prefix compaction summary failed; summarising as text:`, err);
 			}
 			if (reply) {
-				// The same billing rule as sub-agent runs: an aborted call or
-				// usage the subscription gate refused is not a billed step.
-				if (reply.stopReason !== "aborted" && usageWasAdmitted(reply.usage)) billed.push(reply.usage);
+				// A reply that reports any tokens is a billed step, whatever its
+				// stop reason.
+				if (reportsTokens(reply.usage)) billed.push(reply.usage);
+				if (!(reply.usage?.cacheRead > 0)) console.warn(`[chat ${chatId}] prefix compaction summary read no cached tokens; the provider missed the cache`);
 				summary = prefixSummaryText(reply);
 			}
 		}

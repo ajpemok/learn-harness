@@ -386,6 +386,15 @@ export function planTreeToText(tree: PlanTree | undefined, messages: readonly Lh
 	return lines.join("\n");
 }
 
+/** The headings of the summary's required sections, in order. Both
+ * prompts and the prefix reply check read them, so they cannot drift. */
+export const SUMMARY_HEADINGS = [
+	"## The learner's understanding",
+	"## The teaching arc",
+	"## The plan dependency tree",
+	"## The current moment",
+] as const;
+
 /** The summary's required sections, shared by both summary requests so
  * their wording cannot drift. `moment` opens the last section: the text
  * request says where in the transcript the moment sits, the prefix request
@@ -394,18 +403,18 @@ function summarySections(planTreeText: string | null, moment: string): string {
 	const planSection = planTreeText ?? "No plan tree exists in this session (nothing was persisted).";
 	return `Write the summary with EXACTLY these sections, in this order:
 
-## The learner's understanding
+${SUMMARY_HEADINGS[0]}
 The most detailed picture you can give of what this learner knows and how that EVOLVED across the session: what they answered and how well (quiz outcomes, correct reasoning, mistakes), their stated or displayed confidence, misconceptions that surfaced, which were corrected and which still stand. This section carries the most weight — future teaching decisions hang on it.
 
-## The teaching arc
+${SUMMARY_HEADINGS[1]}
 How the session progressed: what was covered and in what order, which explanations landed and which didn't, how the learner responded, where the momentum went. Include probe-phase findings if present.
 
-## The plan dependency tree
+${SUMMARY_HEADINGS[2]}
 Reproduce the session's current plan tree verbatim from the structure below — do not drop nodes, edges, or statuses.
 
 ${planSection}
 
-## The current moment
+${SUMMARY_HEADINGS[3]}
 ${moment}: any question or problem awaiting the learner's answer, any commitment the agent has made that a later turn must honor, and the immediate next step.`;
 }
 
@@ -448,7 +457,7 @@ export function buildPrefixCompactionInstruction(input: {
 	/** The session kind, as for buildCompactionPrompt. */
 	kind: "teach" | "practice" | "probe";
 }): string {
-	return `Pause the lesson. Do not call a tool and do not address the learner. You are compacting this session: write the summary your future self will read INSTEAD of the conversation above. Your summary replaces everything above except the most recent messages, which stay verbatim after it.
+	return `Pause the lesson. Do not call a tool and do not address the learner. You are compacting this session: write the summary your future self will read INSTEAD of the conversation above. Your summary replaces everything above except the most recent messages, which stay verbatim after it. Your summary will be placed before those recent messages, so write The current moment as the state at the end of the conversation and say that the recent messages below lead up to it.
 
 ${summarySections(input.planTreeText, "What is happening RIGHT NOW")}
 

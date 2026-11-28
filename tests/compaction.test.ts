@@ -380,8 +380,8 @@ SPAN`;
 			`${opening}\n\n${sections("No plan tree exists in this session (nothing was persisted).")}`);
 	});
 
-	it("the prefix instruction keeps the sections and rules, drops the transcript and says where the summary goes", () => {
-		const expected = (plan: string) => `Pause the lesson. Do not call a tool and do not address the learner. You are compacting this session: write the summary your future self will read INSTEAD of the conversation above. Your summary replaces everything above except the most recent messages, which stay verbatim after it.
+	it("the prefix instruction keeps the sections and rules, drops the transcript and says where the summary goes and what the current moment is", () => {
+		const expected = (plan: string) => `Pause the lesson. Do not call a tool and do not address the learner. You are compacting this session: write the summary your future self will read INSTEAD of the conversation above. Your summary replaces everything above except the most recent messages, which stay verbatim after it. Your summary will be placed before those recent messages, so write The current moment as the state at the end of the conversation and say that the recent messages below lead up to it.
 
 Write the summary with EXACTLY these sections, in this order:
 
