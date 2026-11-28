@@ -27,6 +27,7 @@ Runtime credentials, learning data, private hostnames and deployment inventories
 | Headless Hosting | Standalone Linux image, persistent state/auth/sources separation, health route and remote ChatGPT callback completion | `Dockerfile`, `.dockerignore`, `docs/headless.md`, web-subscription modules and tests |
 | Study Files | Headless source-root confinement; retain upstream file/PDF/image handling within that boundary | `src/agent/tools/fs-shared.ts`, `tests/headless-sources.test.ts` |
 | Shutdown | Initialise cleanup before the model catalogue, plugins and requests; close notification streams and cancel web provider transports on signals; let Next drain and exit | `instrumentation.ts`, `src/server/shutdown.ts`, `scripts/smoke-shutdown-runtime.mjs` |
+| Shared Provider Service | One service container owns subscription credentials and the Claude Code sign-in for a primary and a secondary instance; the secondary refuses changes to keys, model choices, the Claude Code switch and custom endpoints; the service is bundled in its own build step and shipped in the image | `src/provider-service/`, `src/server/provider-service-client.ts`, `src/server/shared-providers.ts`, `src/core/provider-role.ts`, `src/agent/claude-code/remote.ts`, `scripts/build-provider-service.mjs`, `Dockerfile`, `docs/headless.md`, `tests/provider-service.test.ts` |
 
 Prefer upstream behaviour for model admission, billing disclosure, question authority, persistence and rendering.
 Apply our wording and presentation preferences around those behaviours.
@@ -37,6 +38,10 @@ For example, use "situations that suggest the wrong method" and "targets least r
 Retain correct forms such as "sign-in" and "self-assessment", and preserve code, identifiers, filenames and quotations exactly.
 The [APA hyphenation principles](https://apastyle.apa.org/style-grammar-guidelines/spelling-hyphenation/hyphenation) explain the distinction between dictionary spellings and temporary compounds.
 Retain shutdown cancellation for discovery and queued credential refreshes; closing providers only on process exit can leave Next waiting for their HTTP requests.
+
+The fork runs Pi SDK 1.6.0 for `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core`, from local commit `f7e1a993`.
+Upstream `main` is on 1.5.2, so the next upstream Pi update will conflict in `package.json` and `package-lock.json`, and in the plugin lockfiles that commit also changed.
+Keep the higher version.
 
 ## Intentional Conflict Resolutions: 0.4.0
 
@@ -144,6 +149,17 @@ The full dependency audit reported 16 vulnerable entries: two critical, four hig
 Production dependencies alone reported five: three high and two moderate.
 These checks use synthetic credentials, fixture endpoints and a synthetic CLI.
 They do not establish real sign-in, provider entitlement, Claude account use or live deployment acceptance.
+
+## Fixes Taken From Upstream Main
+
+Two fixes were cherry-picked from upstream `main` ahead of the next release tag.
+
+| Upstream Commit | Local Commit | Change |
+| --- | --- | --- |
+| `8b38deb5` | `f4e2e067` | Retry transient ChatGPT model discovery failures |
+| `e3cfff6e` | `e8ff6823` | Let the Claude CLI finish retrying a dropped stream |
+
+The next tag merge will contain the same changes, so those hunks should resolve as already applied.
 
 ## Future Updates
 
