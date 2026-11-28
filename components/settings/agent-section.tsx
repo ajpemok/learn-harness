@@ -996,7 +996,7 @@ export function AgentSection({
 					/>
 				</SettingsRow>
 				<SettingsRow
-					label="Keep Warm For (Minutes)"
+					label="Keep Warm for (Minutes)"
 					hint={`${resolvedCacheWarming.windowMinutes} min`}
 					dimmed={!resolvedCacheWarming.enabled}
 				>

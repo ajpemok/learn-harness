@@ -19,6 +19,12 @@
  * so a wall clock change cannot extend it. `dispatchedAt` keeps the wall
  * clock time for records.
  *
+ * Each entry carries a generation number, so a reader that acted on one
+ * capture can tell whether the chat's current capture is still the same one.
+ * It also carries a SHA-256 fingerprint of the credential Pi resolved for the
+ * provider at dispatch (`credentialFingerprint`). An entry whose fingerprint
+ * cannot be computed is never published.
+ *
  * The entry holds references to the context and the reply, not copies. The
  * agent loop builds a new context object for every request, and the agent's
  * `convertToLlm` (`toLlmMessages`) returns a new message array each time.
@@ -26,6 +32,7 @@
  * as structured clones.
  */
 
+import { createHash } from "node:crypto";
 import {
 	getPromptCacheTtlMs,
 	type Api,
@@ -36,6 +43,7 @@ import {
 	type StreamFunction,
 } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { piModels } from "../agent/models.ts";
 
 /** What the conversation engine applies to the request being dispatched.
  * The capture sits outside the engine, so it reads these separately. */
@@ -51,12 +59,23 @@ export interface LastRequest {
 	/** The replayable options (REPLAY_OPTION_KEYS); undefined when the
 	 *  request carried none of them. */
 	options: SimpleStreamOptions | undefined;
-	/** Date.now() when the request was handed to the provider stream. For
-	 *  records only; expiry never reads it. */
+	/** Identifies the capture. Each dispatch takes a higher number, and a
+	 *  refresh keeps it. */
+	generation: number;
+	/** Date.now() when the request or the last successful refresh was handed
+	 *  to the provider stream. For records only; expiry never reads it. */
 	dispatchedAt: number;
 	/** The monotonic clock (performance.now() in production) when the
-	 *  request was handed to the provider stream. */
+	 *  conversation request was handed to the provider stream. A refresh
+	 *  never changes it. The warm window runs from it. */
+	requestSentAt: number;
+	/** The monotonic clock when the conversation request or the last
+	 *  successful refresh was handed to the provider stream. The expiry runs
+	 *  from it. */
 	sentAt: number;
+	/** SHA-256 of the credential Pi resolved for the provider when the
+	 *  request was dispatched (`credentialFingerprint`). */
+	credential: string;
 	/** The cache lifetime of the request's retention in milliseconds. */
 	lifetimeMs: number;
 	/** sentAt plus lifetimeMs, on the same monotonic clock. */
@@ -128,16 +147,42 @@ export function cacheReplayRoute(model: Model<Api>): boolean {
 }
 
 interface Entry {
-	request: Omit<LastRequest, "reply">;
+	request: Omit<LastRequest, "reply" | "credential">;
 	/** Set when the reply published the entry. */
 	reply?: AssistantMessage;
+	/** Set with `reply`. */
+	credential?: string;
 }
 
-// Next route handlers can load separate module instances, so the map lives on
-// globalThis (the same registry pattern as compaction.ts).
-const g = globalThis as typeof globalThis & { __lhLastRequest?: Map<string, Entry> };
+// Next route handlers can load separate module instances, so the map and the
+// generation counter live on globalThis (the same registry pattern as
+// compaction.ts).
+const g = globalThis as typeof globalThis & { __lhLastRequest?: Map<string, Entry>; __lhLastRequestGeneration?: number };
 function entries(): Map<string, Entry> {
 	return (g.__lhLastRequest ??= new Map());
+}
+function nextGeneration(): number {
+	g.__lhLastRequestGeneration = (g.__lhLastRequestGeneration ?? 0) + 1;
+	return g.__lhLastRequestGeneration;
+}
+
+/** A SHA-256 hex digest of the credential Pi resolves for the provider: the
+ * auth values (API key, headers and base URL) and the provider configuration
+ * values that `Models.getAuth` returns. For Anthropic that is a stored
+ * credential when one exists, otherwise ANTHROPIC_AUTH_TOKEN, then
+ * ANTHROPIC_OAUTH_TOKEN, then ANTHROPIC_API_KEY, then the workload identity
+ * federation settings. Undefined when Pi resolves no credential or the
+ * resolution fails. The secret itself is never kept. */
+export async function credentialFingerprint(provider: string): Promise<string | undefined> {
+	try {
+		const resolved = await piModels().getAuth(provider);
+		if (!resolved) return undefined;
+		const { apiKey, headers, baseUrl } = resolved.auth;
+		const value = JSON.stringify({ apiKey: apiKey ?? null, headers: headers ?? null, baseUrl: baseUrl ?? null, env: resolved.env ?? null });
+		return createHash("sha256").update(value).digest("hex");
+	} catch {
+		return undefined;
+	}
 }
 
 /** The monotonic clock the capture and its readers use by default. */
@@ -168,7 +213,8 @@ function cacheEvidence(reply: AssistantMessage, model: Model<Api>): boolean {
  * latest, then calls through unchanged. `engineState` returns the cache
  * retention and thinking level the engine applies to that request. `now` is
  * the monotonic clock (tests inject one). The agent receives the stream as
- * returned; the capture only waits on its final result. */
+ * returned. The capture waits on its final result and on the credential
+ * fingerprint, which it starts computing at dispatch. */
 export function captureRequests(
 	chatId: string,
 	streamFn: StreamFunction,
@@ -190,12 +236,15 @@ export function captureRequests(
 		// "none", a route outside the allowlist, or options a replay cannot
 		// send again.
 		if (lifetime === undefined || !cacheReplayRoute(model) || !replay) return stream;
+		const credential = credentialFingerprint(model.provider);
 		const entry: Entry = {
 			request: {
 				model,
 				context,
 				options: replay.options,
+				generation: nextGeneration(),
 				dispatchedAt,
+				requestSentAt: sentAt,
 				sentAt,
 				lifetimeMs: lifetime,
 				expiresAt: sentAt + lifetime,
@@ -205,15 +254,17 @@ export function captureRequests(
 			},
 		};
 		entries().set(chatId, entry);
-		const settle = (reply: AssistantMessage | undefined) => {
+		const settle = (reply: AssistantMessage | undefined, fingerprint: string | undefined) => {
 			// A newer dispatch, a clear or a sweep has replaced this entry.
 			if (entries().get(chatId) !== entry) return;
-			if (reply && cacheEvidence(reply, model)) entry.reply = reply;
-			else entries().delete(chatId);
+			if (reply && fingerprint !== undefined && cacheEvidence(reply, model)) {
+				entry.reply = reply;
+				entry.credential = fingerprint;
+			} else entries().delete(chatId);
 		};
 		Promise.resolve()
 			.then(() => stream.result())
-			.then(settle, () => settle(undefined));
+			.then(async (reply) => settle(reply, await credential), () => settle(undefined, undefined));
 		return stream;
 	};
 }
@@ -227,20 +278,24 @@ export function lastRequestOf(chatId: string, now = monotonicNow()): LastRequest
 		entries().delete(chatId);
 		return undefined;
 	}
-	return entry.reply ? { ...entry.request, reply: entry.reply } : undefined;
+	return entry.reply && entry.credential !== undefined ? { ...entry.request, reply: entry.reply, credential: entry.credential } : undefined;
 }
 
 /** After a refresh of the chat's cache entry succeeded, move the published
- * entry's send times to the refresh's and its expiry to the new send time
- * plus the entry's lifetime. `sentAt` is on the monotonic clock and `dispatchedAt` on the
- * wall clock. Does nothing when the chat has no published entry. */
-export function refreshLastRequest(chatId: string, sentAt: number, dispatchedAt = Date.now()): void {
+ * entry's last send times to the refresh's and its expiry to the new send
+ * time plus the entry's lifetime. `requestSentAt` stays. `sentAt` is on the
+ * monotonic clock and `dispatchedAt` on the wall clock. Returns false and
+ * changes nothing when the chat has no published entry of that generation. */
+export function refreshLastRequest(chatId: string, generation: number, sentAt: number, dispatchedAt = Date.now()): boolean {
 	const entry = entries().get(chatId);
-	if (!entry?.reply) return;
+	if (!entry?.reply || entry.request.generation !== generation) return false;
 	entry.request = { ...entry.request, dispatchedAt, sentAt, expiresAt: sentAt + entry.request.lifetimeMs };
+	return true;
 }
 
-/** Forget the chat's captured request. */
-export function clearLastRequest(chatId: string): void {
+/** Forget the chat's captured request. With a generation, forget it only
+ * when the current entry has that generation. */
+export function clearLastRequest(chatId: string, generation?: number): void {
+	if (generation !== undefined && entries().get(chatId)?.request.generation !== generation) return;
 	entries().delete(chatId);
 }

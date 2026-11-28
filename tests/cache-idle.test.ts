@@ -39,11 +39,11 @@ fs.writeFileSync(process.env.LH_AUTH_FILE!, "{}");
 globalThis.fetch = async () => { throw new Error("CLOSED: unexpected network request"); };
 const { chatStore } = await import("../src/store/chats.ts");
 const { writeSettings } = await import("../src/store/settings.ts");
-const { awaitCompaction, compactionInFlight, kickCompaction } = await import("../src/server/compaction.ts");
+const { awaitCompaction, compactionInFlight, kickCompaction, promptTokensOf } = await import("../src/server/compaction.ts");
 import type { CompactionDeps, PrefixSummaryRequest } from "../src/server/compaction.ts";
 const { captureRequests, clearLastRequest, lastRequestOf } = await import("../src/server/last-request.ts");
 import type { LastRequest } from "../src/server/last-request.ts";
-const { cacheIdlePending, cancelCacheIdle, scheduleCacheIdle } = await import("../src/server/cache-idle.ts");
+const { awaitCacheRefresh, cacheIdlePending, cancelAllCacheIdle, cancelCacheIdle, scheduleCacheIdle } = await import("../src/server/cache-idle.ts");
 import type { CacheIdleHost, IdleClock } from "../src/server/cache-idle.ts";
 const { eventsResponse } = await import("../src/server/events-stream.ts");
 const { beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
@@ -216,6 +216,25 @@ async function scheduled(label: string, overrides: Parameters<typeof hostFor>[2]
 	return { ...s, ...time, ...h };
 }
 
+/** A refresh stream the test ends by hand with `end`. An abort ends it with
+ * an aborted reply. */
+function handRefresh() {
+	const sent: SimpleStreamOptions[] = [];
+	let end: (reply: AssistantMessage) => void = () => { throw new Error("no refresh in flight"); };
+	const streamFn: StreamFunction = (_model, _context, options) => {
+		sent.push(options as SimpleStreamOptions);
+		const stream = createAssistantMessageEventStream();
+		end = (reply) => stream.end(reply);
+		options!.signal!.addEventListener("abort", () => stream.end(withUsage(fauxAssistantMessage("", { stopReason: "aborted" }), zeroUsage())));
+		return stream;
+	};
+	return { streamFn, sent, end: (reply: AssistantMessage) => end(reply) };
+}
+
+/** The process's shutdown state (shutdown.ts). Tests set `draining` and
+ * restore it. */
+const shutdownState = () => (globalThis as unknown as Record<symbol, { draining: boolean }>)[Symbol.for("lh.serverShutdown")]!;
+
 const refreshEntries = (chatId: string) => (chatStore.getChat(chatId)?.turns ?? []).filter((turn) => turn.kind === "cache-refresh");
 const markerOf = (chatId: string) => activeCompactionOf(chatStore.getChat(chatId)!.messages);
 
@@ -257,6 +276,32 @@ describe("scheduling", () => {
 		const none = chatStore.createChat("schedule nothing");
 		scheduleCacheIdle(none.id, t.host);
 		assert.equal(cacheIdlePending(none.id), false);
+	});
+
+	it("schedules nothing while a turn runs for the chat or after shutdown has begun", async () => {
+		const s = await session("schedule refused");
+		const time = fakeClock(s.entry.sentAt);
+		const h = hostFor(s.chatId, time.clock);
+		assert.ok(beginTurn(s.chatId));
+		try {
+			scheduleCacheIdle(s.chatId, h.host);
+		} finally {
+			endTurn(s.chatId);
+		}
+		assert.equal(time.timers.length, 0, "a running turn");
+		assert.equal(cacheIdlePending(s.chatId), false);
+		const shutdown = shutdownState();
+		shutdown.draining = true;
+		try {
+			scheduleCacheIdle(s.chatId, h.host);
+		} finally {
+			shutdown.draining = false;
+		}
+		assert.equal(time.timers.length, 0, "the server drains");
+		assert.equal(cacheIdlePending(s.chatId), false);
+		scheduleCacheIdle(s.chatId, h.host);
+		assert.equal(time.live().length, 1, "otherwise one timer");
+		await cancelCacheIdle(s.chatId);
 	});
 });
 
@@ -368,6 +413,21 @@ describe("warming", () => {
 		assert.equal(cacheIdlePending(s.chatId), false);
 	});
 
+	it("the window runs from the last real request: a settle with no new capture after a refresh does not restart it", async () => {
+		const s = await scheduled("warm window anchor", { settings: settingsWith({ windowMinutes: 5 }) });
+		await s.fire();
+		assert.equal(s.refreshes.length, 1, "270 s after the request");
+		const refreshed = lastRequestOf(s.chatId, s.clock.t)!;
+		assert.equal(refreshed.requestSentAt, s.entry.requestSentAt, "the refresh keeps the request's send time");
+		assert.equal(refreshed.sentAt, s.clock.t, "and extends the expiry from its own");
+		// A turn settles without sending a request: the settle schedules again
+		// from the same capture.
+		scheduleCacheIdle(s.chatId, s.host);
+		await s.fire();
+		assert.equal(s.refreshes.length, 1, "540 s after the request: past the five-minute window");
+		assert.equal(cacheIdlePending(s.chatId), false);
+	});
+
 	it("each failing precondition leads to idle compaction when it is on, and to nothing when it is off", async () => {
 		const budgetModel = { ...MODEL, compat: undefined } as Model<Api>;
 		const cases: Array<[string, { settings?: Partial<Settings["cacheWarming"]>; overrides?: Parameters<typeof hostFor>[2]; capture?: Parameters<typeof session>[1] }]> = [
@@ -437,6 +497,113 @@ describe("warming", () => {
 		cancelCacheIdle(hit.chatId);
 	});
 
+	it("a refresh another model served is a miss: its usage is recorded under that model, and it warns, clears the capture and stops", async (t) => {
+		const warn = t.mock.method(console, "warn", () => {});
+		const s = await scheduled("warm served", { reply: () => ({ ...withUsage(fauxAssistantMessage(""), usage(3, 1, 500_000)), responseModel: "fallback-model" }), settings: settingsWith({}, { idleCompaction: true }) });
+		await s.fire();
+		assert.equal(s.refreshes.length, 1);
+		const [entry, ...others] = refreshEntries(s.chatId);
+		assert.equal(others.length, 0);
+		assert.equal(entry!.model, "anthropic:fallback-model");
+		assert.equal(warn.mock.callCount(), 1);
+		assert.ok(String(warn.mock.calls[0]!.arguments[0]).includes("served by fallback-model"));
+		assert.equal(lastRequestOf(s.chatId, s.clock.t), undefined);
+		assert.equal(s.calls.compactionDeps, 0);
+		assert.equal(s.live().length, 0);
+		assert.equal(cacheIdlePending(s.chatId), false);
+
+		const same = await scheduled("warm served same", { reply: () => ({ ...withUsage(fauxAssistantMessage(""), usage(3, 1, 500_000)), responseModel: MODEL.id }) });
+		await same.fire();
+		assert.equal(refreshEntries(same.chatId)[0]!.model, MODEL_ID);
+		assert.equal(same.live().length, 1, "the requested model is a hit");
+		await cancelCacheIdle(same.chatId);
+	});
+
+	it("a credential change after the capture sends nothing and clears the capture", async (t) => {
+		const warn = t.mock.method(console, "warn", () => {});
+		for (const [label, change] of [
+			["a replaced key", () => { process.env.ANTHROPIC_API_KEY = "replaced"; }],
+			["a removed key", () => { delete process.env.ANTHROPIC_API_KEY; }],
+		] as const) {
+			const s = await scheduled(`warm credential ${label}`, { settings: settingsWith({}, { idleCompaction: true }) });
+			try {
+				change();
+				await s.fire();
+			} finally {
+				process.env.ANTHROPIC_API_KEY = "fixture";
+			}
+			assert.equal(s.refreshes.length, 0, label);
+			assert.equal(s.calls.compactionDeps, 0, `${label}: no compaction either`);
+			assert.equal(lastRequestOf(s.chatId, s.clock.t), undefined, `${label}: the capture is cleared`);
+			assert.equal(cacheIdlePending(s.chatId), false);
+		}
+		assert.equal(warn.mock.callCount(), 2);
+	});
+
+	it("a refresh keys its usage to the last assistant message before it was sent", async () => {
+		const hand = handRefresh();
+		const s = await scheduled("warm message id", { engine: { streamFn: hand.streamFn } });
+		const firing = s.fire();
+		await tick();
+		assert.equal(hand.sent.length, 1, "the refresh is in flight");
+		// A turn's reply lands while the refresh is in flight.
+		chatStore.saveMessages(s.chatId, [...chatStore.getChat(s.chatId)!.messages, big("u3"), assistant("newer reply")]);
+		hand.end(withUsage(fauxAssistantMessage(""), usage(3, 1, 500_000)));
+		await firing;
+		assert.equal(refreshEntries(s.chatId)[0]!.messageId, LAST_ASSISTANT_ID);
+		await cancelCacheIdle(s.chatId);
+	});
+
+	for (const [label, reply] of [
+		["a hit", () => withUsage(fauxAssistantMessage(""), usage(3, 1, 500_000))],
+		["a miss", () => withUsage(fauxAssistantMessage(""), usage(10, 1, 0, 500_000))],
+	] as const) {
+		it(`a newer capture during a refresh: the old refresh (${label}) neither extends nor clears it, and schedules nothing`, async (t) => {
+			t.mock.method(console, "warn", () => {});
+			const hand = handRefresh();
+			const s = await scheduled(`warm newer capture ${label}`, { engine: { streamFn: hand.streamFn } });
+			const firing = s.fire();
+			await tick();
+			assert.equal(hand.sent.length, 1);
+			// A newer conversation request publishes its own capture.
+			const stream = createAssistantMessageEventStream();
+			captureRequests(s.chatId, () => stream, () => ({ retention: undefined, level: "high" }))(MODEL, normalizeContext({ messages: [newUserMessage("newer")] }), { sessionId: s.chatId });
+			stream.end(withUsage(fauxAssistantMessage("newer"), CACHED()));
+			await stream.result();
+			await tick();
+			const newer = lastRequestOf(s.chatId, s.clock.t)!;
+			assert.ok(newer.generation > s.entry.generation);
+			hand.end(reply());
+			await firing;
+			const after = lastRequestOf(s.chatId, s.clock.t)!;
+			assert.ok(after, "the newer capture is not cleared");
+			assert.equal(after.generation, newer.generation);
+			assert.equal(after.sentAt, newer.sentAt, "nor extended");
+			assert.equal(after.expiresAt, newer.expiresAt);
+			assert.equal(s.live().length, 0, "nothing scheduled");
+			assert.equal(cacheIdlePending(s.chatId), false);
+		});
+	}
+
+	it("the cancel resolves only once a refresh in flight has settled and recorded its usage", async () => {
+		const hand = handRefresh();
+		const s = await scheduled("warm cancel waits", { engine: { streamFn: hand.streamFn } });
+		const firing = s.fire();
+		await tick();
+		assert.equal(hand.sent.length, 1);
+		let settled = false;
+		const waited = awaitCacheRefresh(s.chatId).then(() => { settled = true; });
+		await tick();
+		assert.equal(settled, false, "the refresh is still in flight");
+		assert.equal(hand.sent[0]!.signal!.aborted, false, "waiting does not abort it");
+		hand.end(withUsage(fauxAssistantMessage(""), usage(3, 1, 500_000)));
+		await waited;
+		assert.equal(refreshEntries(s.chatId).length, 1, "its usage is recorded first");
+		assert.equal(s.live().length, 1, "and the idle timer stays");
+		await firing;
+		await cancelCacheIdle(s.chatId);
+	});
+
 	it("an unset retention resolves as Pi does: a PI_CACHE_RETENTION change after the capture stops warming", async () => {
 		try {
 			const same = await scheduled("warm env unchanged");
@@ -466,10 +633,11 @@ describe("warming", () => {
 			assert.equal(s.refreshes.length, 1, "the refresh is in flight");
 			const signal = s.refreshes[0]!.options.signal!;
 			assert.equal(signal.aborted, false);
-			cancelCacheIdle(s.chatId); // what chat-handler does when a turn's input is accepted
+			const cancelled = cancelCacheIdle(s.chatId); // what chat-handler does when a turn is admitted
 			assert.equal(signal.aborted, true);
+			await cancelled;
+			assert.equal(refreshEntries(s.chatId).length, recorded, `${label}: recorded before the cancel resolves`);
 			await firing;
-			assert.equal(refreshEntries(s.chatId).length, recorded, label);
 			assert.ok(lastRequestOf(s.chatId, s.clock.t), `${label}: the capture is kept`);
 			assert.equal(s.live().length, 0);
 			assert.equal(cacheIdlePending(s.chatId), false);
@@ -484,7 +652,7 @@ describe("idle compaction", () => {
 	const idleOnly = (idleThresholdTokens = 40_000) => settingsWith({ enabled: false }, { idleCompaction: true, idleThresholdTokens });
 
 	it("runs only above the idle threshold, on the cached prefix, and schedules nothing after it", async () => {
-		const below = await scheduled("idle below", { settings: idleOnly(10_000_000) });
+		const below = await scheduled("idle below", { settings: idleOnly(10_000_000), compaction: { thresholdTokens: 10_000_000 } });
 		await below.fire();
 		await awaitCompaction(below.chatId);
 		assert.equal(below.calls.prefix.length + below.calls.text, 0);
@@ -500,6 +668,7 @@ describe("idle compaction", () => {
 		const [timer] = s.live();
 		await s.fire();
 		assert.ok(compactionInFlight(s.chatId), "the same in-flight registry the turn-start gate awaits");
+		while (!sent.length) await tick();
 		release();
 		await awaitCompaction(s.chatId);
 		assert.equal(sent.length, 1);
@@ -516,6 +685,13 @@ describe("idle compaction", () => {
 		await s.fire();
 		await awaitCompaction(s.chatId);
 		assert.equal(s.calls.prefix.length, 1, "the large effective threshold does not block it");
+		// The projected context (about 500,000 tokens) sits between an
+		// effective threshold of 100,000 and an idle threshold of 10,000,000.
+		const between = await scheduled("idle threshold effective below", { settings: idleOnly(10_000_000), compaction: { thresholdTokens: 100_000 } });
+		await between.fire();
+		await awaitCompaction(between.chatId);
+		assert.equal(between.calls.prefix.length, 1, "the smaller effective threshold applies");
+		assert.ok(markerOf(between.chatId));
 	});
 
 	it("requirePrefix: nothing is summarised when the prefix request cannot be built", async () => {
@@ -533,14 +709,45 @@ describe("idle compaction", () => {
 		assert.ok(lastRequestOf(s.chatId, s.clock.t), "the capture is untouched");
 	});
 
-	it("requirePrefix: after the prefix request is sent, an unusable reply still falls back to the text summary", async () => {
-		const s = await scheduled("idle prefix fallback", { settings: idleOnly(), prefixReply: () => withUsage(fauxAssistantMessage("Let's keep going!"), usage(10, 20, 50_000)) });
+	it("requirePrefix: an unusable prefix reply sends no text call and records an attempt", async () => {
+		const s = await scheduled("idle prefix unusable", { settings: idleOnly(), prefixReply: () => withUsage(fauxAssistantMessage("Let's keep going!"), usage(10, 20, 50_000)) });
 		await s.fire();
 		await awaitCompaction(s.chatId);
 		assert.equal(s.calls.prefix.length, 1);
-		assert.equal(s.calls.text, 1);
-		assert.ok(markerOf(s.chatId)!.content.endsWith("TEXT SUMMARY"));
+		assert.equal(s.calls.text, 0);
+		assert.equal(markerOf(s.chatId), null);
+		const turns = chatStore.getChat(s.chatId)!.turns ?? [];
+		assert.deepEqual(turns.map((turn) => turn.kind), ["compaction-attempt"]);
+		assert.deepEqual(turns[0]!.steps.map((step) => [step.inputTokens, step.outputTokens, step.cacheReadTokens]), [[10, 20, 50_000]]);
 	});
+
+	for (const label of ["session deletion", "shutdown"] as const) {
+		it(`requirePrefix: ${label} during the prefix call sends nothing further`, async () => {
+			let release = undefined as (() => void) | undefined;
+			const s = await scheduled(`idle prefix ${label}`, { settings: idleOnly(), compaction: { summarizePrefix: async () => {
+				await new Promise<void>((resolve) => { release = resolve; });
+				return withUsage(fauxAssistantMessage("Let's keep going!"), usage(10, 20, 50_000));
+			} } });
+			await s.fire();
+			assert.ok(compactionInFlight(s.chatId));
+			while (!release) await tick();
+			const shutdown = shutdownState();
+			if (label === "session deletion") assert.equal((await deleteChatSession(s.chatId, "preserve-graph")).ok, true);
+			else {
+				shutdown.draining = true;
+				cancelAllCacheIdle();
+			}
+			try {
+				release();
+				await awaitCompaction(s.chatId);
+			} finally {
+				shutdown.draining = false;
+			}
+			assert.equal(s.calls.text, 0);
+			assert.equal(s.live().length, 0);
+			assert.equal(cacheIdlePending(s.chatId), false);
+		});
+	}
 
 	it("uses the cached prefix whatever the prefixSummary setting says", async () => {
 		for (const prefixSummary of [false, true]) {
@@ -644,8 +851,11 @@ describe("cancelling", () => {
 				await firing;
 				assert.equal(cacheIdlePending('waiting'), false);
 				assert.equal(cacheIdlePending('refreshing'), false);
+				scheduleCacheIdle('waiting', host);
+				assert.equal(cacheIdlePending('waiting'), false, 'no scheduling while the server drains');
+				assert.equal(timers.length, 2);
 				assert.equal((await window.read()).done, true);
-			`], { encoding: "utf8", timeout: 20_000, env: { ...originalEnv, NODE_ENV: "test", LH_DATA_DIR: fixture, LH_AUTH_FILE: path.join(fixture, "auth.json") } });
+			`], { encoding: "utf8", timeout: 20_000, env: { ...originalEnv, NODE_ENV: "test", LH_DATA_DIR: fixture, LH_AUTH_FILE: path.join(fixture, "auth.json"), ANTHROPIC_API_KEY: "fixture" } });
 			assert.equal(child.status, 0, child.stderr || String(child.error));
 		} finally {
 			fs.rmSync(fixture, { recursive: true, force: true });
@@ -683,8 +893,81 @@ describe("chat-handler wiring", () => {
 			assert.deepEqual(pendingAtRequest, [false, false], "the second turn cancelled it before its request");
 			assert.ok(cacheIdlePending(chat.id), "and its settle scheduled a new one");
 		} finally {
-			cancelCacheIdle(chat.id);
+			await cancelCacheIdle(chat.id);
 			piModels().setProvider(builtin);
 		}
+	});
+
+	/** A chat whose turns run through the handler on a fixture Anthropic
+	 * provider. `order` records each conversation request as "turn request". */
+	async function handlerChat(label: string, run: (chat: { id: string }, turn: (text: string) => Promise<Response>, order: string[]) => Promise<void>) {
+		const builtin = piModels().getProvider("anthropic")!;
+		const chat = chatStore.createChat(label);
+		const order: string[] = [];
+		const stream: StreamFunction = (m, c, options) => {
+			order.push("turn request");
+			return faux.streamSimple(m, c, options);
+		};
+		piModels().setProvider(createProvider({ id: "anthropic", models: [MODEL], auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } }, api: { stream, streamSimple: stream } }));
+		try {
+			writeSettings({ version: 1, graph: { enabled: false }, models: { strong: { model: { provider: "anthropic", id: MODEL.id } } } });
+			const turn = async (text: string) => {
+				faux.setResponses([fauxAssistantMessage([fauxText(`reply to ${text}`)])]);
+				const response = await handleChatInput(chat.id, { type: "text", text }, (options) => createTeacherAgent(undefined, options));
+				const handle = runningTurn(chat.id);
+				if (handle) await new Response(handle.subscribe()).text();
+				return response;
+			};
+			await run(chat, turn, order);
+		} finally {
+			await cancelCacheIdle(chat.id);
+			piModels().setProvider(builtin);
+		}
+	}
+
+	it("a refresh still settling when a turn's input arrives: the turn's first request waits for it, and its usage keys to the old reply", async () => {
+		await handlerChat("handler refresh settling", async (chat, turn, order) => {
+			assert.equal((await turn("first")).status, 200);
+			const entry = lastRequestOf(chat.id)!;
+			assert.ok(entry);
+			const firstReply = chatStore.getChat(chat.id)!.messages.findLast((message) => message.role === "assistant")!;
+			const hand = handRefresh();
+			const time = fakeClock(entry.sentAt);
+			scheduleCacheIdle(chat.id, hostFor(chat.id, time.clock, { engine: { level: entry.level, streamFn: hand.streamFn } }).host);
+			const firing = time.fire();
+			await tick();
+			assert.equal(hand.sent.length, 1, "the refresh is in flight");
+			order.length = 0;
+			const second = turn("second");
+			for (let i = 0; i < 5; i++) await tick();
+			assert.equal(order.length, 0, "the turn sends nothing while the refresh is in flight");
+			order.push("refresh settled");
+			hand.end(withUsage(fauxAssistantMessage(""), usage(3, 1, promptTokensOf(entry.reply.usage))));
+			assert.equal((await second).status, 200);
+			await firing;
+			assert.deepEqual(order, ["refresh settled", "turn request"]);
+			const [refreshEntry, ...others] = refreshEntries(chat.id);
+			assert.equal(others.length, 0);
+			assert.equal(refreshEntry!.messageId, firstReply.id, "keyed to the reply before the refresh, not the new turn's");
+		});
+	});
+
+	it("a rejected input leaves the idle timer in place", async () => {
+		await handlerChat("handler rejected input", async (chat, turn) => {
+			assert.equal((await turn("first")).status, 200);
+			const entry = lastRequestOf(chat.id)!;
+			const time = fakeClock(entry.sentAt);
+			scheduleCacheIdle(chat.id, hostFor(chat.id, time.clock, { engine: { level: entry.level } }).host);
+			assert.equal(time.live().length, 1);
+			// Another owner holds the chat, so the turn is refused at admission.
+			assert.ok(beginTurn(chat.id));
+			try {
+				assert.equal((await turn("refused")).status, 409);
+			} finally {
+				endTurn(chat.id);
+			}
+			assert.equal(time.live().length, 1, "the timer is still set");
+			assert.ok(cacheIdlePending(chat.id));
+		});
 	});
 });

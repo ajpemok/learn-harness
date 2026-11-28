@@ -24,7 +24,7 @@ Output is excluded; one-hour writes are a subset of writes and are not counted t
 
 Expanded Session stats shows three further rows below **Cache hit rate**. The server derives them from the turn log in [`sessionCost`](../src/core/prices.ts). Each row has its own visibility rule, so each can appear without the cache hit rate row and the cache hit rate row can appear without them.
 
-The fold reads the log in order and sorts it into four kinds of entry. A refresh entry has `kind: "cache-refresh"` and records one call that replays the session's last request to keep the provider's prompt cache alive. A compaction attempt entry has `kind: "compaction-attempt"` and records the billed calls of a compaction that saved no marker; see [Compaction Summary Requests](#compaction-summary-requests). A compaction entry belongs to a compaction marker. Every other entry is a real turn.
+The fold reads the log in order and sorts it into four kinds of entry. A refresh entry has `kind: "cache-refresh"` and records one call that replays the session's last request to keep the provider's prompt cache alive. A compaction attempt entry has `kind: "compaction-attempt"` and records the billed calls of a compaction that saved no marker, or of a cached-prefix reply that another model served; see [Compaction Summary Requests](#compaction-summary-requests). A compaction entry belongs to a compaction marker. Every other entry is a real turn.
 
 **Cold cache turns** reads `cold of eligible`. A real turn is eligible when all of the following hold:
 
@@ -138,10 +138,23 @@ It becomes readable only when its reply shows the provider cached the request up
 Any other reply deletes the entry.
 An older reply cannot publish over a newer request.
 
+Each entry is bound to the credential that made it.
+At dispatch the capture asks Pi's `Models.getAuth` for the credential it resolves for the provider, and stores a SHA-256 hash of the resolved auth values and provider configuration, never the secret.
+For Anthropic, Pi resolves a stored credential first, then `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and the workload identity federation settings, in that order.
+A key saved under **Settings → Providers** reaches Pi through the process environment.
+When Pi resolves no credential, the entry is never published.
+Before a refresh and before a cached-prefix request, the server computes the fingerprint again.
+When it differs or cannot be computed, the server deletes the entry and sends nothing, so a learner who replaces the key during a pause is never charged for the old conversation under the new key.
+
+Each entry also has a generation number, and each new request takes a higher one.
+A refresh extends, deletes or reschedules an entry only while the chat's current entry has the generation it replayed.
+
 The capture measures the cache lifetime on a monotonic clock (`performance.now()`), so a wall clock change cannot extend it.
-The entry also records the wall clock send time, for records only.
-An entry expires at its monotonic send time plus the cache lifetime.
-A successful idle cache refresh moves both send times to the refresh's and the expiry to the new send time plus the same lifetime.
+The entry keeps two monotonic send times: the conversation request's (`requestSentAt`) and the last send that used the entry (`sentAt`).
+It also records the wall clock time of the last send, for records only.
+An entry expires at its last send time plus the cache lifetime.
+A successful idle cache refresh moves the last send times to the refresh's and the expiry to the new send time plus the same lifetime.
+It never changes the conversation request's send time.
 A read deletes an expired entry, every new request deletes all expired entries, and deleting a session deletes its entry.
 
 #### When the Cached-Prefix Request Runs
@@ -158,9 +171,10 @@ The cached-prefix request runs only when all of these hold:
 8. After its leading system message, the entry's request equals the saved record's model-facing projection before that reply, message for message, including content, tool IDs, signatures and image data.
 9. The projected messages from that reply onward, plus the instruction, count at most 12 blocks. A tool result counts one for its wrapper, one per content block and one more per image block, because Pi's conversion can wrap the result and move its images. Every other message counts its content blocks, and string content counts one. The instruction counts one. Anthropic looks back about 20 block positions from a cache breakpoint for an earlier entry, and the request moves the breakpoint from the end of the recorded request to the instruction.
 10. The appended messages do not add the request's first image block. When the recorded request has no image block and the messages after it have one, counting images inside tool results, the text request runs.
+11. The credential Pi resolves now has the fingerprint the entry stored. Otherwise the server also deletes the entry.
 
-When any condition fails, the text request runs.
-It serialises the span as labelled text below the summary prompt ([`buildCompactionPrompt`](../src/core/compaction.ts)) and sends it as a one-shot request with `cacheRetention: "none"`, because nothing reads that prompt again.
+When any condition fails, a size-triggered compaction sends the text request, and idle compaction sends nothing.
+The text request serialises the span as labelled text below the summary prompt ([`buildCompactionPrompt`](../src/core/compaction.ts)) and sends it as a one-shot request with `cacheRetention: "none"`, because nothing reads that prompt again.
 
 A question or plugin question that ends a turn leaves its call unanswered in the saved record, because persistence drops the tool acknowledgement.
 For an ordinary turn, the model-facing projection supplies a result saying the question was interrupted.
@@ -173,17 +187,19 @@ Sending the cached-prefix request deletes the chat's entry, whatever the outcome
 The request goes through the conversation engine, so it carries the shared writing guidance, the conversation's retention preference and its reasoning.
 LearnHarness never executes a tool from the reply.
 The request has its own deadline: an abort signal fires after 180 seconds.
-An aborted request falls back to the text request, except under idle compaction, which then ends without a marker.
 
 A cached-prefix reply is usable only when all of these hold:
 
 - Its stop reason is not `error`, `aborted` or `length`, and it has no tool call.
-- Its text, after trimming, begins with the first section heading, with no preamble.
-- The four section headings appear in order as top-level lines: outside any fenced code block and not inside a block quote.
-- Each heading is followed by non-blank content.
-- No other `## ` heading sits between two of the four headings.
+- No other model served it: its `responseModel`, when Pi reports one, is the requested model id.
+- Its text, read as CommonMark by `mdast-util-from-markdown` (the parser [`core/content-reader.ts`](../src/core/content-reader.ts) uses), starts with the first section heading as the document's first node.
+- The four section headings are root-level level-2 headings, in order, and the document has no other root-level level-2 heading, before, between or after them.
+- Each section holds at least one node with non-blank text after its heading. An empty code block or a bare fence holds no text.
 
-Anything else, such as tutor chatter, a refusal written as text, a partial summary or headings quoted inside a code block, falls back to the text request.
+A heading inside a fenced or indented code block or a block quote is not a root-level heading.
+Anything else, such as tutor chatter, a refusal written as text, a partial summary, headings quoted inside a code block or an extra section, makes the reply unusable.
+An unusable, failed, timed-out or aborted reply sends a size-triggered compaction to the text request, so that compaction sends two requests.
+Idle compaction sends no text request: it ends without a marker, so it sends one request at most.
 The text request's own validation is unchanged.
 
 #### Cache Evidence and Misses
@@ -196,16 +212,22 @@ A valid reply is still saved as the summary; the warning only makes the miss vis
 
 #### Usage
 
-The marker's usage entry records the cached-prefix request as a step when its reply reports any input, output, cache read or cache write tokens, whatever its stop reason.
+A call is a step only when it reports input, output, cache read or cache write tokens above zero, on success or failure.
+The marker's usage entry records the cached-prefix request as a step when its reply reports tokens, whatever its stop reason.
 A request that throws adds no step, so a call the provider billed without returning usage is not recorded.
-The text request's step follows when it ran.
+The text request's step follows when it ran and reported tokens.
+With no step, the marker gets no usage entry.
 After the marker is saved, the chat's entry is cleared, because the next conversation request starts from the summary.
 
-A compaction can bill calls and save no marker: the text request throws or returns a blank summary after the cached-prefix request, the text request stops at the output limit, or an idle compaction's request reaches its deadline.
-When at least one of its calls reported a token count above zero, the server appends one `compaction-attempt` entry keyed to the saved record's last assistant message.
-Its steps are the cached-prefix request, then the text request when that reported usage.
-The text summariser returns the usage it received even when it then fails on an output-limit stop or a blank summary, so that step is recorded.
+A compaction can bill calls and save no marker: the text request fails or returns a blank summary, the text request stops at the output limit, or an idle compaction's prefix reply is unusable, fails or reaches its deadline.
+When at least one of its calls reported tokens, the server appends one `compaction-attempt` entry keyed to the saved record's last assistant message.
+Its steps are the cached-prefix request, then the text request when that reported tokens.
+The text summariser reads the runner's usage callback, which fires before the runner throws on an error reply.
+So an error reply with usage, an output-limit stop and a blank summary each keep their usage, and the step is recorded.
 When no call reported usage, nothing is recorded.
+
+A cached-prefix reply that another model served is unusable, and its usage is not a step of the marker's entry.
+The server records it as a `compaction-attempt` entry of its own, under `<provider>:<responseModel>`.
 
 ### Idle Cache Policy
 
@@ -217,9 +239,9 @@ Both are off by default, and both sit under **Settings → Agent → Context**, 
 | Setting | Key | Default | Effect |
 | --- | --- | --- | --- |
 | Keep Prompt Cache Warm While Idle | `cacheWarming.enabled` | Off | Replays the session's last request with a one-token output cap, so the provider refreshes the entry. Each refresh costs a cache read of the context. |
-| Keep Warm For (Minutes) | `cacheWarming.windowMinutes` | 30 | Warming stops this many minutes after the last real turn request. Whole minutes from 5 to 120. |
+| Keep Warm for (Minutes) | `cacheWarming.windowMinutes` | 30 | Warming stops this many minutes after the last real conversation request. A refresh does not extend the window. Whole minutes from 5 to 120. |
 | Compact Before Cache Expires | `compaction.idleCompaction` | Off | Summarises the session on the cached prefix while the entry is alive, so a later cold resume starts from a small context. |
-| Idle Compaction Threshold | `compaction.idleThresholdTokens` | 80,000 | Idle compaction runs only when the projected context is above this many tokens. At least 32,000. |
+| Idle Compaction Threshold | `compaction.idleThresholdTokens` | 80,000 | Idle compaction runs only when the projected context is above the smaller of this many tokens and the effective compaction threshold. At least 32,000. |
 
 With both on, a session is warmed until the window ends and is then compacted once.
 Idle compaction always tries the cached-prefix request, whatever **Reuse Prompt Cache for Compaction Summaries** says.
@@ -227,60 +249,74 @@ The sanitiser clamps a stored window to 5 to 120 and rounds it, and floors a sto
 The settings PUT rejects values outside those bounds.
 
 Both behaviours read the capture described under [Compaction Summary Requests](#compaction-summary-requests), so they run only on the direct Anthropic Messages route.
-[`server/cache-idle.ts`](../src/server/cache-idle.ts) holds one record per chat: its timer, the send time of the last real turn request and the abort controller of a refresh in flight.
+[`server/cache-idle.ts`](../src/server/cache-idle.ts) holds one record per chat: its timer and the refresh in flight.
 Its timing uses the capture's monotonic clock, so a wall clock change cannot move a timer or extend the warm window.
+The warm window runs from the capture's conversation request send time (`requestSentAt`).
+A refresh never moves that time, and a turn that settles without sending a request does not restart the window.
 
 #### When the Timer Fires
 
 When a turn settles, the server reads the chat's capture.
-It sets one timer at Pi's refresh moment (`getCacheWarmingDelayMs`): 90% of the cache lifetime, at least ten seconds before expiry.
+It sets one timer at Pi's refresh moment (`getCacheWarmingDelayMs`): 90% of the cache lifetime after the capture's last send, at least ten seconds before expiry.
 That is 270 seconds for a five-minute entry and 54 minutes for a one-hour entry.
-It records the capture's send time as the last real turn's.
 With no capture, or when that moment has already passed, it sets no timer.
+While a turn runs for the chat or the server drains for shutdown, settling schedules nothing.
 
-Accepting a turn's input clears the chat's timer and aborts a refresh in flight, before the turn-start compaction gate.
-Deleting the session does the same, and server shutdown clears every timer and aborts every refresh.
+A turn waits for a refresh in flight to settle before the turn-start compaction gate, and leaves the timer in place.
+Once the turn is admitted and owns the chat, the server clears the timer, aborts a refresh in flight and waits until that refresh has settled and recorded its usage.
+The turn's first request goes out only after that.
+An input refused before admission, such as a stale answer or a second turn for the same chat, leaves the timer in place for the rest of the pause.
+Deleting the session clears the timer and aborts a refresh in flight, and server shutdown clears every timer and aborts every refresh.
 
-When the timer fires, each of these stops the policy for the session until the next turn settles:
+When the timer fires, the server first computes the fingerprint of the credential Pi resolves now.
+Then each of these stops the policy for the session until the next turn settles:
 
-1. The chat has no live capture.
-2. A turn is running or a compaction is in flight.
+1. The chat has no live capture, or the capture is not the one the timer was set for.
+2. A turn is running, a compaction is in flight or the server drains.
 3. No window has the app open, counted as open `/api/events` subscriptions.
 4. The conversation no longer resolves, resolves to a model other than the captured one, or its connection does not allow background use.
+
+No await separates these checks from sending the refresh.
 
 #### The Refresh Request
 
 The server reads the settings again and sends a refresh when all of these hold:
 
 - Warming is on.
-- The last real turn request was sent less than the window ago.
+- The conversation request was sent less than the window ago.
 - The engine would apply the resolved retention and the thinking level the captured request used.
 - Pi's `isCacheWarmingReplayable` accepts the options the engine would send.
 - Pi's `evaluateCacheWarming` has prices for the model at the reply's prompt size: fresh input plus cache read plus cache write.
 
+When those hold but the credential fingerprint differs from the capture's or cannot be computed, the server logs a warning, deletes the capture, sends nothing and stops.
 The policy does not use Pi's warm-or-stop estimate of expected savings.
 
 The refresh sends the captured model and context unchanged through the conversation engine, with Pi's `getCacheWarmingRequestOptions`: the captured options with `maxTokens: 1`, `disableContinuation: true` and no retries.
 The engine adds authentication, the retention preference and reasoning, as it does for the cached-prefix summary request.
-When the reply reports any input, output, cache read or cache write tokens, the server saves its usage as a `cache-refresh` entry keyed to the saved record's last assistant message.
+Before it sends the refresh, the server notes the saved record's last assistant message.
+When the reply reports any input, output, cache read or cache write tokens, the server saves its usage as a `cache-refresh` entry keyed to that message, so a turn that starts meanwhile never takes the refresh's cost.
 Session stats counts these entries under **Cache refreshes**.
 
-A refresh succeeds when its reply stops with neither `error` nor `aborted` and its cache read tokens are at least 90% of the captured reply's prompt size: fresh input plus cache read plus cache write.
+A refresh succeeds when its reply stops with neither `error` nor `aborted`, the requested model served it, and its cache read tokens are at least 90% of the captured reply's prompt size: fresh input plus cache read plus cache write.
 Positive cache reads alone do not prove a full hit, because a provider can read part of the prefix and write the rest.
-On success the capture's send times move to the refresh's, its expiry moves to the new send time plus the same lifetime, and the next timer is set from the refresh.
-Any other outcome is a miss: the provider wrote some or all of the context to the cache again at full price, or the request failed.
+On success the capture's last send times move to the refresh's, its expiry moves to the new send time plus the same lifetime, and the next timer is set from the refresh.
+Any other outcome is a miss: the provider wrote some or all of the context to the cache again at full price, another model served the request, or the request failed.
 On a miss the server logs a warning naming the chat, with both numbers when the reply finished, deletes the capture and stops, and no idle compaction follows.
+A reply whose `responseModel` differs from the requested model id records its usage under `<provider>:<responseModel>`.
 A refresh that a new turn aborts records its usage when it reported any, and stops without a warning.
+
+A refresh acts only on the capture it replayed.
+When a newer conversation request has replaced that capture, the refresh neither extends nor deletes the newer one and schedules nothing.
 
 #### Idle Compaction
 
-When a refresh condition fails and idle compaction is on, the server compacts once if the projected context is above the idle threshold.
+When a refresh condition fails and idle compaction is on, the server compacts once if the projected context is above the smaller of the idle threshold and the effective compaction threshold.
 The estimate is the one the settle kick uses.
-The compaction uses the settle kick's dependencies, with two changes: the trigger is the smaller of the idle threshold and the effective compaction threshold, and `requirePrefix` is set.
-With `requirePrefix`, compaction summarises only when the cached-prefix request can be built, which is when conditions 1 to 10 above hold.
+The compaction uses the settle kick's dependencies with that smaller trigger and `requirePrefix` set.
+With `requirePrefix`, compaction summarises only on the cached-prefix request, which runs when conditions 1 to 11 above hold.
 Otherwise nothing is summarised, no compaction status is announced and the record is unchanged.
-Once the cached-prefix request is sent, an unusable reply still falls back to the text request.
-A request that reaches its 180-second deadline ends the compaction without a marker; its reported usage becomes a `compaction-attempt` entry.
+Idle compaction never sends the text request, so it sends one request at most.
+An unusable, failed, timed-out or aborted prefix reply ends the compaction without a marker, and its reported usage becomes a `compaction-attempt` entry.
 Idle compaction joins the in-flight registry the settle kick uses, so the next turn-start gate waits for it.
 Nothing is scheduled after it.
 
@@ -288,10 +324,17 @@ Nothing is scheduled after it.
 
 Nothing here guarantees a cache hit.
 A provider can evict an entry early or send a request to another server, and the refresh or the summary request then misses at cache-write price.
-Warming spends money while the learner is away: one cache read of the context per refresh, every 4.5 minutes on five-minute retention.
+Warming spends money while the learner is away.
+Each refresh costs a cache read of the context plus one output token.
 The warm window caps that spending.
+A miss ends the chain of refreshes until the next turn settles.
 Warming also stops at the first check after the last app window closes.
 Idle compaction spends one summary request on a session that may never resume.
+
+For example, take a 30-minute warm window.
+On five-minute retention, the checks fall 4.5, 9, 13.5, 18, 22.5 and 27 minutes after the conversation request, so a pause that outlasts the window costs 6 refreshes.
+The check at 31.5 minutes is past the window and sends nothing.
+On one-hour retention, the first check falls at 54 minutes, past the window, so the pause costs no refresh.
 
 ### Optional reasoning-aware estimates (OpenAI Responses only)
 

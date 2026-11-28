@@ -177,7 +177,7 @@ describe("AgentSection (thin SSR)", () => {
 			/>);
 			return html.split('data-testid="group-context"')[1]?.split('data-testid="group-prompts"')[0] ?? "";
 		};
-		const labels = ["Keep Prompt Cache Warm While Idle", "Keep Warm For (Minutes)", "Compact Before Cache Expires", "Idle Compaction Threshold"];
+		const labels = ["Keep Prompt Cache Warm While Idle", "Keep Warm for (Minutes)", "Compact Before Cache Expires", "Idle Compaction Threshold"];
 		const controls = ["toggle-cache-warming", "input-cache-warming-window", "toggle-idle-compaction", "input-idle-compaction-threshold"];
 		const off = render();
 		const positions = ['data-testid="compaction-row-reasoning"', ...controls.map((id) => `data-testid="${id}"`)].map((marker) => off.indexOf(marker));
