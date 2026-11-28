@@ -143,7 +143,7 @@ async function session(label: string, options: { retention?: CacheRetention; lev
 type Settings = ReturnType<CacheIdleHost["settings"]>;
 const settingsWith = (cacheWarming: Partial<Settings["cacheWarming"]> = {}, compaction: Partial<Settings["compaction"]> = {}): Settings => ({
 	cacheWarming: { enabled: true, windowMinutes: 30, ...cacheWarming },
-	compaction: { thresholdTokens: 150_000, includeReasoning: false, idleCompaction: false, idleThresholdTokens: 40_000, ...compaction },
+	compaction: { thresholdTokens: 150_000, includeReasoning: false, prefixSummary: false, idleCompaction: false, idleThresholdTokens: 40_000, ...compaction },
 });
 
 interface Refresh { model: Model<Api>; context: LastRequest["context"]; options: SimpleStreamOptions }
@@ -210,7 +210,7 @@ function hostFor(chatId: string, clock: IdleClock & { t: number }, overrides: {
 /** One idle chat scheduled on a fake clock at its capture's send time. */
 async function scheduled(label: string, overrides: Parameters<typeof hostFor>[2] = {}, captureOptions: Parameters<typeof session>[1] = {}) {
 	const s = await session(label, captureOptions);
-	const time = fakeClock(s.entry.dispatchedAt);
+	const time = fakeClock(s.entry.sentAt);
 	const h = hostFor(s.chatId, time.clock, overrides);
 	scheduleCacheIdle(s.chatId, h.host);
 	return { ...s, ...time, ...h };
@@ -232,18 +232,18 @@ describe("scheduling", () => {
 	it("sets one timer at Pi's refresh moment for five-minute and one-hour lifetimes", async () => {
 		const short = await scheduled("schedule short");
 		assert.equal(short.live().length, 1);
-		assert.equal(short.live()[0]!.at, short.entry.dispatchedAt + 270_000, "90% of five minutes");
+		assert.equal(short.live()[0]!.at, short.entry.sentAt + 270_000, "90% of five minutes");
 		assert.ok(cacheIdlePending(short.chatId));
 		const long = await scheduled("schedule long", {}, { retention: "long" });
-		assert.equal(long.entry.expiresAt - long.entry.dispatchedAt, 3_600_000);
-		assert.equal(long.live()[0]!.at, long.entry.dispatchedAt + 3_240_000, "90% of one hour");
+		assert.equal(long.entry.expiresAt - long.entry.sentAt, 3_600_000);
+		assert.equal(long.live()[0]!.at, long.entry.sentAt + 3_240_000, "90% of one hour");
 		cancelCacheIdle(short.chatId);
 		cancelCacheIdle(long.chatId);
 	});
 
 	it("sets no timer when the moment has passed or no entry exists, and clears earlier state", async () => {
 		const s = await session("schedule passed");
-		const time = fakeClock(s.entry.dispatchedAt + 280_000);
+		const time = fakeClock(s.entry.sentAt + 280_000);
 		scheduleCacheIdle(s.chatId, hostFor(s.chatId, time.clock).host);
 		assert.equal(time.timers.length, 0);
 		assert.equal(cacheIdlePending(s.chatId), false);
@@ -329,6 +329,7 @@ describe("warming", () => {
 		const events: string[] = [];
 		const off = subscribe((event) => { if (event.type === "record-changed" && event.chatId === s.chatId) events.push(event.type); });
 		const firedAt = s.live()[0]!.at;
+		const before = Date.now();
 		await s.fire();
 		off();
 		assert.equal(s.refreshes.length, 1);
@@ -344,12 +345,14 @@ describe("warming", () => {
 		assert.equal(entry!.kind, "cache-refresh");
 		assert.equal(entry!.messageId, LAST_ASSISTANT_ID);
 		assert.equal(entry!.model, MODEL_ID);
-		assert.equal(entry!.at, new Date(firedAt).toISOString());
+		const at = Date.parse(entry!.at);
+		assert.ok(at >= before && at <= Date.now(), "the record's time is wall clock time");
 		assert.deepEqual(entry!.steps, [{ inputTokens: 3, outputTokens: 1, cacheReadTokens: 500_000, cacheWriteTokens: 0, cacheWrite1hTokens: 0, reasoningTokens: 0 }]);
 		assert.deepEqual(events, ["record-changed"]);
 
 		const refreshed = lastRequestOf(s.chatId, firedAt)!;
-		assert.equal(refreshed.dispatchedAt, firedAt);
+		assert.equal(refreshed.sentAt, firedAt);
+		assert.ok(refreshed.dispatchedAt >= before && refreshed.dispatchedAt <= Date.now(), "the wall clock send time moves to the refresh");
 		assert.equal(refreshed.expiresAt, firedAt + 300_000);
 		assert.equal(s.live()[0]!.at, firedAt + 270_000);
 		cancelCacheIdle(s.chatId);
@@ -408,6 +411,48 @@ describe("warming", () => {
 			assert.equal(cacheIdlePending(s.chatId), false);
 		});
 	}
+
+	it("a refresh that reads less than 90% of the captured prompt is a miss: it warns with both numbers, clears the capture and stops", async (t) => {
+		const warn = t.mock.method(console, "warn", () => {});
+		// The captured reply's prompt is 10 fresh + 500,000 written = 500,010 tokens.
+		const s = await scheduled("warm partial miss", { reply: () => withUsage(fauxAssistantMessage(""), usage(50_010, 1, 450_000)), settings: settingsWith({}, { idleCompaction: true }) });
+		await s.fire();
+		assert.equal(s.refreshes.length, 1);
+		assert.equal(warn.mock.callCount(), 1);
+		const text = String(warn.mock.calls[0]!.arguments[0]);
+		assert.ok(text.includes(s.chatId), text);
+		assert.ok(text.includes("read 450000 cached tokens of the 500010-token captured prompt"), text);
+		assert.equal(lastRequestOf(s.chatId, s.clock.t), undefined);
+		assert.equal(refreshEntries(s.chatId).length, 1, "the billed refresh is recorded");
+		assert.equal(s.calls.compactionDeps, 0, "no idle compaction follows a miss");
+		assert.equal(s.live().length, 0);
+		assert.equal(cacheIdlePending(s.chatId), false);
+
+		warn.mock.resetCalls();
+		const hit = await scheduled("warm 90% read", { reply: () => withUsage(fauxAssistantMessage(""), usage(50_001, 1, 450_009)) });
+		await hit.fire();
+		assert.equal(warn.mock.callCount(), 0);
+		assert.ok(lastRequestOf(hit.chatId, hit.clock.t), "90% of the captured prompt is a hit");
+		assert.equal(hit.live().length, 1, "rescheduled");
+		cancelCacheIdle(hit.chatId);
+	});
+
+	it("an unset retention resolves as Pi does: a PI_CACHE_RETENTION change after the capture stops warming", async () => {
+		try {
+			const same = await scheduled("warm env unchanged");
+			assert.equal(same.entry.retention, "short");
+			await same.fire();
+			assert.equal(same.refreshes.length, 1);
+			cancelCacheIdle(same.chatId);
+			const changed = await scheduled("warm env changed");
+			process.env.PI_CACHE_RETENTION = "long";
+			await changed.fire();
+			assert.equal(changed.refreshes.length, 0);
+			assert.equal(cacheIdlePending(changed.chatId), false);
+		} finally {
+			delete process.env.PI_CACHE_RETENTION;
+		}
+	});
 
 	it("a refresh aborted by a new turn records reported usage only and stops quietly", async (t) => {
 		const warn = t.mock.method(console, "warn", () => {});
@@ -497,6 +542,28 @@ describe("idle compaction", () => {
 		assert.ok(markerOf(s.chatId)!.content.endsWith("TEXT SUMMARY"));
 	});
 
+	it("uses the cached prefix whatever the prefixSummary setting says", async () => {
+		for (const prefixSummary of [false, true]) {
+			const s = await scheduled(`idle prefixSummary ${prefixSummary}`, { settings: settingsWith({ enabled: false }, { idleCompaction: true, idleThresholdTokens: 40_000, prefixSummary }), compaction: { prefixSummary } });
+			await s.fire();
+			await awaitCompaction(s.chatId);
+			assert.equal(s.calls.prefix.length, 1, String(prefixSummary));
+			assert.equal(s.calls.text, 0, String(prefixSummary));
+		}
+	});
+
+	it("a prefix reply that read less than 90% of the captured prompt warns with both numbers and is still used", async (t) => {
+		const warn = t.mock.method(console, "warn", () => {});
+		const s = await scheduled("idle partial miss", { settings: idleOnly(), prefixReply: () => withUsage(fauxAssistantMessage([fauxText(SUMMARY)]), usage(100_000, 200, 400_000, 10)) });
+		await s.fire();
+		await awaitCompaction(s.chatId);
+		const misses = warn.mock.calls.filter((call) => String(call.arguments[0]).includes("missed part of the cache"));
+		assert.equal(misses.length, 1);
+		const text = String(misses[0]!.arguments[0]);
+		assert.ok(text.includes(s.chatId) && text.includes("read 400000 cached tokens of the 500010-token captured prompt"), text);
+		assert.ok(markerOf(s.chatId)!.content.endsWith(SUMMARY));
+	});
+
 	it("with both on, the session is warmed until the window ends, then compacted once", async () => {
 		const s = await scheduled("warm then compact", { settings: settingsWith({ windowMinutes: 5 }, { idleCompaction: true }) });
 		await s.fire();
@@ -549,7 +616,7 @@ describe("cancelling", () => {
 				const reply = { role: 'assistant', content: [], stopReason: 'stop', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 500000, totalTokens: 500002, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
 				const signals = [];
 				const timers = [];
-				let t = Date.now();
+				let t = performance.now();
 				const clock = { now: () => t, setTimer: (check, at) => { const timer = { check, cleared: false }; timers.push(timer); return timer; }, clearTimer: (timer) => { timer.cleared = true; } };
 				const engine = { model, streamFn: (m, c, options) => { signals.push(options.signal); return { result: () => new Promise((resolve) => options.signal.addEventListener('abort', () => resolve({ ...reply, stopReason: 'aborted', usage: { ...reply.usage, input: 0, output: 0, cacheWrite: 0 } }))) }; } };
 				const host = {
@@ -558,7 +625,7 @@ describe("cancelling", () => {
 					backgroundAllowed: () => true,
 					engineFor: () => engine,
 					cacheRetention: () => undefined,
-					settings: () => ({ cacheWarming: { enabled: true, windowMinutes: 30 }, compaction: { thresholdTokens: 150000, includeReasoning: false, idleCompaction: false, idleThresholdTokens: 80000 } }),
+					settings: () => ({ cacheWarming: { enabled: true, windowMinutes: 30 }, compaction: { thresholdTokens: 150000, includeReasoning: false, prefixSummary: false, idleCompaction: false, idleThresholdTokens: 80000 } }),
 					compactionDeps: () => null,
 					clock,
 				};

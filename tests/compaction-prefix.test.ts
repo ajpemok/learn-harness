@@ -42,12 +42,14 @@ process.env = { PATH: originalEnv.PATH, HOME: directory, NODE_ENV: "test", NODE_
 fs.writeFileSync(process.env.LH_AUTH_FILE!, "{}");
 globalThis.fetch = async () => { throw new Error("CLOSED: unexpected network request"); };
 const { chatStore } = await import("../src/store/chats.ts");
-const { ensureCompacted, kickCompaction, awaitCompaction, PREFIX_SUFFIX_BLOCK_LIMIT } = await import("../src/server/compaction.ts");
+const { ensureCompacted, kickCompaction, awaitCompaction, PREFIX_SUFFIX_BLOCK_LIMIT, PREFIX_SUMMARY_DEADLINE_MS, SummaryFailedError, subagentSummarizer } = await import("../src/server/compaction.ts");
 import type { CompactionDeps, PrefixSummaryRequest } from "../src/server/compaction.ts";
 const { cacheReplayRoute, captureRequests, lastRequestOf, clearLastRequest, refreshLastRequest } = await import("../src/server/last-request.ts");
 import type { EngineRequestState, LastRequest } from "../src/server/last-request.ts";
 const { deleteChatSession } = await import("../src/server/chats.ts");
-const { activeCompactionOf, buildPrefixCompactionInstruction, newCompactionMarker, newUserMessage, SUMMARY_HEADINGS, toLlmMessages } = await import("../src/core/index.ts");
+const { activeCompactionOf, buildPrefixCompactionInstruction, INTERRUPTED_TEXT, newCompactionMarker, newUserMessage, QUESTION_WAITING_TEXT, SUMMARY_HEADINGS, toLlmMessages } = await import("../src/core/index.ts");
+const { subscribe } = await import("../src/core/events.ts");
+const { persistTurn } = await import("../src/server/turn-service.ts");
 import type { LhMessage } from "../src/core/index.ts";
 const { piModels, piEngineForSpec } = await import("../src/agent/models.ts");
 const { createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
@@ -110,9 +112,11 @@ function fixture(label: string, captureOverrides: Partial<LastRequest> = {}, sav
 		context: normalizeContext({ systemPrompt: "SYSTEM PROMPT", tools: TOOLS, messages: projection.slice(0, lastAssistant) }),
 		options: { sessionId: chat.id, maxTokens: 1_234, identity: { attribution: { name: "Fixture", url: "https://fixture.invalid" } } },
 		dispatchedAt: T0,
+		sentAt: T0,
+		lifetimeMs: SHORT_MS,
 		expiresAt: T0 + SHORT_MS,
 		modelId: MODEL_ID,
-		retention: undefined,
+		retention: "short",
 		level: "high",
 		reply: projection[lastAssistant] as AssistantMessage,
 		...captureOverrides,
@@ -132,6 +136,7 @@ function depsFor(chatId: string, captured: LastRequest | undefined, overrides: P
 		kind: "teach",
 		thresholdTokens: 40_000,
 		systemPromptTokens: 100,
+		prefixSummary: true,
 		lastRequest: () => captured,
 		now: () => T0 + 60_000,
 		summarize: async (prompt) => {
@@ -229,16 +234,17 @@ describe("captureRequests", () => {
 		assert.equal(lastRequestOf(chatId), undefined, "no entry: no effect");
 		const { fn, streams } = handStream();
 		captureRequests(chatId, fn, () => ({ retention: undefined, level: "high" }))(MODEL, normalizeContext({ messages: [] }));
-		const pendingAt = Date.now() + 60_000;
+		const pendingAt = performance.now() + 60_000;
 		refreshLastRequest(chatId, pendingAt);
 		streams[0]!.end(good());
 		await tick();
 		const published = lastRequestOf(chatId)!;
-		assert.notEqual(published.dispatchedAt, pendingAt, "a pending entry is not moved");
-		const later = published.dispatchedAt + 200_000;
-		refreshLastRequest(chatId, later);
+		assert.notEqual(published.sentAt, pendingAt, "a pending entry is not moved");
+		const later = published.sentAt + 200_000;
+		refreshLastRequest(chatId, later, T0);
 		const moved = lastRequestOf(chatId, later)!;
-		assert.equal(moved.dispatchedAt, later);
+		assert.equal(moved.sentAt, later);
+		assert.equal(moved.dispatchedAt, T0, "the wall clock send time moves too");
 		assert.equal(moved.expiresAt, later + SHORT_MS);
 		assert.equal(moved.reply, published.reply);
 		assert.equal(moved.context, published.context);
@@ -266,10 +272,12 @@ describe("captureRequests", () => {
 		assert.equal(published.retention, "long");
 		assert.equal(published.level, "medium");
 		assert.equal(published.reply, reply);
-		assert.ok(published.dispatchedAt >= before && published.dispatchedAt <= Date.now());
-		assert.equal(published.expiresAt, published.dispatchedAt + 3_600_000);
+		assert.ok(published.dispatchedAt >= before && published.dispatchedAt <= Date.now(), "dispatchedAt is wall clock time");
+		assert.ok(published.sentAt <= performance.now(), "sentAt is monotonic clock time");
+		assert.equal(published.expiresAt, published.sentAt + 3_600_000);
 		await captureOne(chatId, good());
-		assert.equal(lastRequestOf(chatId)!.expiresAt - lastRequestOf(chatId)!.dispatchedAt, SHORT_MS, "Pi's default retention is short");
+		assert.equal(lastRequestOf(chatId)!.expiresAt - lastRequestOf(chatId)!.sentAt, SHORT_MS, "Pi's default retention is short");
+		assert.equal(lastRequestOf(chatId)!.retention, "short", "stored resolved");
 		clearLastRequest(chatId);
 		assert.equal(lastRequestOf(chatId), undefined);
 	});
@@ -318,10 +326,79 @@ describe("captureRequests", () => {
 	it("an expired entry is deleted on read", async () => {
 		const chatId = "capture-expiry";
 		await captureOne(chatId, good());
-		const { expiresAt, dispatchedAt } = lastRequestOf(chatId)!;
+		const { expiresAt, sentAt } = lastRequestOf(chatId)!;
 		assert.ok(lastRequestOf(chatId, expiresAt - 1));
 		assert.equal(lastRequestOf(chatId, expiresAt), undefined);
-		assert.equal(lastRequestOf(chatId, dispatchedAt), undefined, "deleted, not only hidden");
+		assert.equal(lastRequestOf(chatId, sentAt), undefined, "deleted, not only hidden");
+	});
+
+	it("measures the lifetime on the monotonic clock, so a backwards wall clock does not extend it", async (t) => {
+		const chatId = "capture-wall-clock";
+		let mono = 5_000;
+		const { fn, streams } = handStream();
+		captureRequests(chatId, fn, () => ({ retention: undefined, level: "high" }), () => mono)(MODEL, normalizeContext({ messages: [] }));
+		streams[0]!.end(good());
+		await tick();
+		const entry = lastRequestOf(chatId, mono)!;
+		assert.equal(entry.sentAt, 5_000);
+		assert.equal(entry.expiresAt, 5_000 + SHORT_MS);
+		let wall = Date.now() - 3_600_000;
+		t.mock.method(Date, "now", () => wall);
+		mono += SHORT_MS;
+		assert.equal(lastRequestOf(chatId, mono), undefined, "expired by the monotonic clock");
+		// The service's default clock is the same monotonic clock: a capture
+		// whose lifetime ended on it stays ineligible with the wall clock at 0.
+		const sentAt = performance.now() - SHORT_MS - 1;
+		const f = fixture("wall clock backwards", { sentAt, expiresAt: sentAt + SHORT_MS });
+		const { deps, calls } = depsFor(f.chatId, f.captured, { now: undefined });
+		wall = 0;
+		await ensureCompacted(deps, f.chatId);
+		assert.equal(calls.prefix.length, 0);
+		assert.equal(calls.text.length, 1);
+	});
+
+	it("a dispatch that throws synchronously leaves nothing readable", async () => {
+		const chatId = "capture-sync-throw";
+		await captureOne(chatId, good());
+		assert.ok(lastRequestOf(chatId));
+		const throwing: StreamFunction = () => { throw new Error("offline fixture"); };
+		assert.throws(() => captureRequests(chatId, throwing, () => ({ retention: undefined, level: "high" }))(MODEL, normalizeContext({ messages: [] })), /offline fixture/);
+		assert.equal(lastRequestOf(chatId), undefined);
+	});
+
+	it("publishes only when fresh input is at most 10% of the prompt", async () => {
+		for (const [label, reply, published] of [
+			["10% fresh input", usage(100, 20, 900), true],
+			["just over 10%", usage(101, 20, 900), false],
+			["all fresh input with a small cache write", usage(10_000, 20, 0, 10), false],
+		] as const) {
+			const chatId = `capture-fresh ${label}`;
+			await captureOne(chatId, withUsage(fauxAssistantMessage("reply"), reply));
+			assert.equal(!!lastRequestOf(chatId), published, label);
+		}
+	});
+
+	it("publishes only when the requested model served the reply", async () => {
+		const chatId = "capture-response-model";
+		await captureOne(chatId, { ...good(), responseModel: MODEL.id });
+		assert.ok(lastRequestOf(chatId), "the same model");
+		await captureOne(chatId, { ...good(), responseModel: "fallback-model" });
+		assert.equal(lastRequestOf(chatId), undefined, "a fallback model");
+	});
+
+	it("resolves an unset retention as Pi does, from PI_CACHE_RETENTION", async () => {
+		const chatId = "capture-env-retention";
+		try {
+			process.env.PI_CACHE_RETENTION = "long";
+			await captureOne(chatId, good());
+			assert.equal(lastRequestOf(chatId)!.retention, "long");
+			assert.equal(lastRequestOf(chatId)!.expiresAt - lastRequestOf(chatId)!.sentAt, 3_600_000);
+			process.env.PI_CACHE_RETENTION = "short";
+			await captureOne(chatId, good());
+			assert.equal(lastRequestOf(chatId)!.retention, "short");
+		} finally {
+			delete process.env.PI_CACHE_RETENTION;
+		}
 	});
 
 	it("every dispatch deletes the expired entries of every chat", async () => {
@@ -343,20 +420,14 @@ describe("captureRequests", () => {
 		assert.equal(lastRequestOf(chat.id), undefined);
 	});
 
-	it("keeps only plain-data options that change the provider request", async () => {
+	it("keeps the replayable options as structured clones and drops the request's callbacks", async () => {
 		const chatId = "capture-options";
 		const kept = {
 			sessionId: "s",
 			transport: "sse",
-			thinkingBudgets: { high: 8_000 },
 			identity: { attribution: { name: "Fixture", url: "https://fixture.invalid" } },
-			headers: { "x-fixture": "1" },
-			metadata: { user_id: "u" },
 			maxTokens: 1_000,
 			temperature: 0.5,
-			samplingParams: { top_p: 0.9 },
-			toolChoice: "auto",
-			disableContinuation: true,
 		} as const;
 		const options = {
 			...kept,
@@ -379,10 +450,31 @@ describe("captureRequests", () => {
 			deferred: true,
 		} as unknown as SimpleStreamOptions;
 		await captureOne(chatId, good(), undefined, MODEL, undefined, options);
-		assert.deepEqual(lastRequestOf(chatId)!.options, kept);
-		await captureOne(chatId, good(), undefined, MODEL, undefined, { apiKey: "secret", metadata: (() => 1) as never });
-		assert.equal(lastRequestOf(chatId)!.options, undefined, "a function value is dropped even under a kept key");
+		const stored = lastRequestOf(chatId)!.options!;
+		assert.deepEqual(stored, kept);
+		assert.notEqual(stored.identity, kept.identity, "a structured clone, not the caller's object");
+		await captureOne(chatId, good(), undefined, MODEL, undefined, { apiKey: "secret" } as SimpleStreamOptions);
+		assert.equal(lastRequestOf(chatId)!.options, undefined, "no replayable option");
+		await captureOne(chatId, good(), undefined, MODEL, undefined, { identity: (() => 1) as never });
+		assert.equal(lastRequestOf(chatId), undefined, "a kept value that cannot be cloned stores no entry");
 	});
+
+	for (const [key, value] of [
+		["headers", { "x-fixture": "1" }],
+		["metadata", { user_id: "u" }],
+		["toolChoice", "auto"],
+		["samplingParams", { top_p: 0.9 }],
+		["thinkingBudgets", { high: 8_000 }],
+		["disableContinuation", true],
+	] as const) {
+		it(`a request that carries ${key} stores no entry`, async () => {
+			const chatId = `capture-ineligible ${key}`;
+			await captureOne(chatId, good(), undefined, MODEL, undefined, { sessionId: "s" });
+			assert.ok(lastRequestOf(chatId));
+			await captureOne(chatId, good(), undefined, MODEL, undefined, { sessionId: "s", [key]: value } as SimpleStreamOptions);
+			assert.equal(lastRequestOf(chatId), undefined);
+		});
+	}
 });
 
 // ── eligibility ─────────────────────────────────────────────────────────────
@@ -407,12 +499,14 @@ describe("compaction summary path eligibility", () => {
 	});
 
 	it("2. a retention change in either direction uses the text path", async () => {
-		const cases: Array<[CacheRetention | undefined, CacheRetention | undefined, "prefix" | "text"]> = [
+		const cases: Array<[CacheRetention, CacheRetention | undefined, "prefix" | "text"]> = [
 			["long", "long", "prefix"],
 			["short", "long", "text"],
 			["long", "short", "text"],
 			["short", "none", "text"],
-			[undefined, "short", "text"],
+			// An unset setting resolves as Pi resolves it: short by default.
+			["short", undefined, "prefix"],
+			["long", undefined, "text"],
 		];
 		for (const [captured, now, expected] of cases) {
 			const f = fixture(`2 ${captured} to ${now}`, { retention: captured, expiresAt: T0 + 3_600_000 });
@@ -422,7 +516,26 @@ describe("compaction summary path eligibility", () => {
 		// so switching to short before compaction finds nothing to replay.
 		const f = fixture("2 none to short");
 		await captureOne(f.chatId, withUsage(f.captured.reply, CACHED()), { retention: "none", level: "high" });
-		assert.equal(await pathOf(f.chatId, undefined, { lastRequest: () => lastRequestOf(f.chatId), now: () => Date.now(), cacheRetention: () => "short" }), "text");
+		assert.equal(await pathOf(f.chatId, undefined, { lastRequest: () => lastRequestOf(f.chatId), now: undefined, cacheRetention: () => "short" }), "text");
+	});
+
+	it("2. with the setting unset, a PI_CACHE_RETENTION change between capture and compaction uses the text path", async () => {
+		try {
+			const f = fixture("2 env unchanged");
+			await captureOne(f.chatId, withUsage(f.captured.reply, CACHED()), { retention: undefined, level: "high" }, MODEL, f.captured.context);
+			assert.equal(lastRequestOf(f.chatId)!.retention, "short");
+			assert.equal(await pathOf(f.chatId, undefined, { lastRequest: () => lastRequestOf(f.chatId), now: undefined, cacheRetention: () => undefined }), "prefix");
+			const g = fixture("2 env changed");
+			await captureOne(g.chatId, withUsage(g.captured.reply, CACHED()), { retention: undefined, level: "high" }, MODEL, g.captured.context);
+			process.env.PI_CACHE_RETENTION = "long";
+			assert.equal(await pathOf(g.chatId, undefined, { lastRequest: () => lastRequestOf(g.chatId), now: undefined, cacheRetention: () => undefined }), "text");
+			const h = fixture("2 env long at both");
+			await captureOne(h.chatId, withUsage(h.captured.reply, CACHED()), { retention: undefined, level: "high" }, MODEL, h.captured.context);
+			assert.equal(lastRequestOf(h.chatId)!.retention, "long");
+			assert.equal(await pathOf(h.chatId, undefined, { lastRequest: () => lastRequestOf(h.chatId), now: undefined, cacheRetention: () => undefined }), "prefix");
+		} finally {
+			delete process.env.PI_CACHE_RETENTION;
+		}
 	});
 
 	it("3. a thinking level change uses the text path", async () => {
@@ -499,7 +612,7 @@ describe("compaction summary path eligibility", () => {
 			["tool call id", edit(1, (m) => ({ ...m, content: [(m.content as unknown[])[0], { type: "toolCall", id: "call-9", name: "quiz", arguments: {} }] }))],
 			["thinking signature", edit(1, (m) => ({ ...m, content: [{ type: "thinking", thinking: "plan", thinkingSignature: "sig-9" }, (m.content as unknown[])[1]] }))],
 			["tool result id", edit(2, (m) => ({ ...m, toolCallId: "call-9" }))],
-			["one message short", (messages) => messages.slice(1)],
+			["one message short", (messages) => messages.slice(0, -1)],
 			["one message long", (messages) => [...messages, messages.at(-1)!]],
 			["roles swapped", (messages) => [messages[1]!, messages[0]!, ...messages.slice(2)]],
 		];
@@ -528,6 +641,35 @@ describe("compaction summary path eligibility", () => {
 		const result = { id: "r1", role: "toolResult", toolCallId: "call-1", toolName: "quiz", content: blocks(11), isError: false, timestamp: 3 } as LhMessage;
 		f = fixture("9 tool result tail", {}, [...head(), call, result]);
 		assert.equal(await pathOf(f.chatId, f.captured), "text");
+	});
+
+	it("9. a tool result counts its wrapper, its blocks and its images again", async () => {
+		const image = { type: "image", data: "AAAA", mimeType: "image/png" } as const;
+		// The captured request already holds an image, so only the count decides.
+		const head = () => [big("u1"), assistant("a1"), big("u2"), assistant("a2"), newUserMessage(`look: ${"x".repeat(100 * 1024)}`, [image])];
+		const calls = (count: number) => assistant("q", {
+			content: Array.from({ length: count }, (_, i) => ({ type: "toolCall" as const, id: `call-${i}`, name: "fixture_tool", arguments: {} })),
+			stopReason: "toolUse",
+		});
+		const imageResult = (i: number) => ({ id: `r${i}`, role: "toolResult", toolCallId: `call-${i}`, toolName: "fixture_tool", content: [image], isError: false, timestamp: 3 }) as LhMessage;
+		// Two calls (2) plus two image results (3 each) plus the instruction (1).
+		let f = fixture("9 two image results", {}, [...head(), calls(2), imageResult(0), imageResult(1)]);
+		assert.equal(await pathOf(f.chatId, f.captured), "prefix");
+		// Five calls (5) plus five image results (15) plus the instruction (1).
+		f = fixture("9 five image results", {}, [...head(), calls(5), ...[0, 1, 2, 3, 4].map(imageResult)]);
+		assert.equal(await pathOf(f.chatId, f.captured), "text");
+	});
+
+	it("10. a suffix that adds the request's first image block uses the text path", async () => {
+		const image = { type: "image", data: "AAAA", mimeType: "image/png" } as const;
+		const call = assistant("q", { content: [{ type: "toolCall", id: "call-1", name: "fixture_tool", arguments: {} }], stopReason: "toolUse" });
+		const result = { id: "r1", role: "toolResult", toolCallId: "call-1", toolName: "fixture_tool", content: [{ type: "text", text: "Drawn." }, image], isError: false, timestamp: 3 } as LhMessage;
+		let f = fixture("10 first image in a tool result", {}, [big("u1"), assistant("a1"), big("u2"), assistant("a2"), big("u3"), call, result]);
+		assert.equal(await pathOf(f.chatId, f.captured), "text");
+		f = fixture("10 earlier image", {}, [big("u1"), assistant("a1"), big("u2"), assistant("a2"), newUserMessage(`look: ${"x".repeat(100 * 1024)}`, [image]), call, result]);
+		assert.equal(await pathOf(f.chatId, f.captured), "prefix", "the captured request already holds an image");
+		f = fixture("10 earlier image, none after", {}, [big("u1"), assistant("a1"), big("u2"), assistant("a2"), newUserMessage(`look: ${"x".repeat(100 * 1024)}`, [image]), assistant("final reply")]);
+		assert.equal(await pathOf(f.chatId, f.captured), "prefix");
 	});
 });
 
@@ -574,7 +716,7 @@ describe("one prefix attempt per capture", () => {
 		assert.ok(lastRequestOf(f.chatId));
 		return f;
 	}
-	const liveDeps = (chatId: string): Partial<CompactionDeps> => ({ lastRequest: () => lastRequestOf(chatId), now: () => Date.now() });
+	const liveDeps = (chatId: string): Partial<CompactionDeps> => ({ lastRequest: () => lastRequestOf(chatId), now: undefined });
 
 	it("a prefix attempt that fails clears the capture before the text fallback", async () => {
 		const f = await live("consume failed");
@@ -603,7 +745,7 @@ describe("one prefix attempt per capture", () => {
 		assert.equal(calls.prefix.length, 1);
 		const record = chatStore.getChat(f.chatId)!;
 		assert.equal(activeCompactionOf(record.messages), null);
-		assert.equal(record.turns?.length ?? 0, 0, "no marker means no usage");
+		assert.deepEqual(record.turns?.map((turn) => turn.kind), ["compaction-attempt"], "the billed calls are kept as an attempt");
 		assert.equal(lastRequestOf(f.chatId), undefined);
 	});
 
@@ -633,6 +775,12 @@ describe("prefix reply validation", () => {
 		["an empty section", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 1 ? "  \n" : "content")))])],
 		["an empty last section", reply([fauxText(`${sections([learner, arc, plan])}\n\n${moment}\n\n`)])],
 		["a heading inside a line", reply([fauxText(SUMMARY.replace(`${arc}\n`, `See ${arc}\n`))])],
+		["a preamble before the first heading", reply([fauxText(`Here is the summary.\n\n${SUMMARY}`)])],
+		["an indented heading",reply([fauxText(SUMMARY.replace(`${arc}\n`, `  ${arc}\n`))])],
+		["headings inside a fenced code block", reply([fauxText(`${learner}\nSee below.\n\n\`\`\`\n${sections([arc, plan, moment])}\n\`\`\`\n`)])],
+		["headings inside a tilde fence", reply([fauxText(`${learner}\nSee below.\n\n~~~~md\n${sections([arc, plan, moment])}\n~~~~\n`)])],
+		["a block-quoted heading", reply([fauxText(SUMMARY.replace(`${plan}\n`, `> ${plan}\n`))])],
+		["an extra heading between two sections", reply([fauxText(SUMMARY.replace(`${plan}\n`, `## An aside\nMore.\n\n${plan}\n`))])],
 		["a tool call", reply([fauxText(SUMMARY), fauxToolCall("quiz", {})], "toolUse")],
 		["an error stop", reply([fauxText(SUMMARY)], "error")],
 		["an aborted stop", reply([fauxText(SUMMARY)], "aborted")],
@@ -655,6 +803,16 @@ describe("prefix reply validation", () => {
 		await ensureCompacted(deps, chatId);
 		assert.equal(calls.text.length, 0);
 		assert.ok(summaryOf(chatId).endsWith(SUMMARY));
+	});
+
+	it("a fenced block, a block quote or a heading after the last section stays inside a valid summary", async () => {
+		const body = (i: number) => (i === 1 ? "Worked example:\n```\n## not a heading\n```\n> A quoted remark." : `Section ${i + 1} content.`);
+		const text = `\n\n${sections(SUMMARY_HEADINGS, body)}\n\n## Notes\nLast words.`;
+		const { chatId, captured } = fixture("validation fenced content");
+		const { deps, calls } = depsFor(chatId, captured, {}, reply([fauxText(text)]));
+		await ensureCompacted(deps, chatId);
+		assert.equal(calls.text.length, 0);
+		assert.ok(summaryOf(chatId).endsWith(text.trim()));
 	});
 });
 
@@ -689,19 +847,177 @@ describe("prefix summary usage", () => {
 		assert.deepEqual(await run("usage fallback", {}, reply("Let's continue.", "stop", usage(10, 20, 50_000))), [[10, 20, 50_000], [1_000, 100, 0]]);
 	});
 
-	it("a reply that read no cached tokens logs a warning naming the chat", async (t) => {
+	it("a reply that read less than 90% of the captured prompt from the cache logs a warning with both numbers and is still used", async (t) => {
 		const warn = t.mock.method(console, "warn", () => undefined);
-		const { chatId, captured } = fixture("usage miss");
-		const { deps } = depsFor(chatId, captured, {}, reply(SUMMARY, "stop", usage(50_000, 200, 0, 50_000)));
-		await ensureCompacted(deps, chatId);
-		const misses = warn.mock.calls.filter((call) => String(call.arguments[0]).includes("read no cached tokens"));
-		assert.equal(misses.length, 1);
-		assert.ok(String(misses[0]!.arguments[0]).includes(chatId));
-		assert.deepEqual(stepsOf(chatId), [[50_000, 200, 0]], "the miss is still a billed step");
-		warn.mock.resetCalls();
-		const hit = fixture("usage hit");
-		await ensureCompacted(depsFor(hit.chatId, hit.captured).deps, hit.chatId);
-		assert.equal(warn.mock.calls.filter((call) => String(call.arguments[0]).includes("read no cached tokens")).length, 0);
+		const misses = () => warn.mock.calls.filter((call) => String(call.arguments[0]).includes("the provider missed part of the cache"));
+		// The captured reply's prompt: 10 fresh, 0 read, 50,000 written.
+		const capturedReply = (f: ReturnType<typeof fixture>) => ({ ...f.captured, reply: withUsage(f.captured.reply, usage(10, 20, 0, 50_000)) });
+		for (const [label, read, warned] of [["none read", 0, true], ["partly read", 44_000, true], ["90% read", 45_009, false]] as const) {
+			warn.mock.resetCalls();
+			const f = fixture(`usage miss ${label}`);
+			const { deps, calls } = depsFor(f.chatId, capturedReply(f), {}, reply(SUMMARY, "stop", usage(50_010 - read, 200, read, 100)));
+			await ensureCompacted(deps, f.chatId);
+			assert.equal(misses().length, warned ? 1 : 0, label);
+			if (warned) {
+				const text = String(misses()[0]!.arguments[0]);
+				assert.ok(text.includes(f.chatId), label);
+				assert.ok(text.includes(`read ${read} cached tokens of the 50010-token captured prompt`), text);
+			}
+			assert.equal(calls.text.length, 0, `${label}: the valid reply is still used`);
+			assert.ok(summaryOf(f.chatId).endsWith(SUMMARY));
+		}
+	});
+
+	it("a prefix step then a failed text call records one compaction-attempt entry", async () => {
+		const f = fixture("attempt prefix then thrown text");
+		const events: string[] = [];
+		const off = subscribe((event) => { if (event.type === "record-changed" && event.chatId === f.chatId) events.push(event.type); });
+		const { deps } = depsFor(f.chatId, f.captured, { summarize: async () => { throw new Error("offline fixture"); } },
+			reply("Let's continue.", "stop", usage(10, 20, 50_000)));
+		await ensureCompacted(deps, f.chatId);
+		off();
+		const record = chatStore.getChat(f.chatId)!;
+		assert.equal(activeCompactionOf(record.messages), null);
+		const [entry, ...others] = record.turns ?? [];
+		assert.equal(others.length, 0);
+		assert.equal(entry!.kind, "compaction-attempt");
+		assert.equal(entry!.messageId, "a-final reply", "keyed to the saved record's last assistant message");
+		assert.equal(entry!.model, MODEL_ID);
+		assert.deepEqual(stepsOf(f.chatId), [[10, 20, 50_000]]);
+		assert.deepEqual(events, ["record-changed"]);
+	});
+
+	it("a text call that hits the output limit records its usage in the attempt entry", async () => {
+		const f = fixture("attempt text length");
+		const { deps } = depsFor(f.chatId, undefined, {
+			summarize: async () => { throw new SummaryFailedError("Compaction summary hit the output limit and is incomplete", usage(1_000, 4_096)); },
+		});
+		await ensureCompacted(deps, f.chatId);
+		const record = chatStore.getChat(f.chatId)!;
+		assert.equal(activeCompactionOf(record.messages), null);
+		assert.deepEqual(record.turns?.map((turn) => turn.kind), ["compaction-attempt"]);
+		assert.deepEqual(stepsOf(f.chatId), [[1_000, 4_096, 0]]);
+	});
+
+	it("the production text summariser surfaces the usage of a call that hit the output limit", async () => {
+		const id = "length-fixture";
+		const lengthModel = { ...MODEL, provider: id };
+		const stream: StreamFunction = (m, c, options) => {
+			faux.setResponses([withUsage(fauxAssistantMessage("Partial summary", { stopReason: "length" }), usage(700, 64))]);
+			return faux.streamSimple(m, c, options);
+		};
+		piModels().setProvider(createProvider({ id, models: [lengthModel], auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } }, api: { stream, streamSimple: stream } }));
+		try {
+			const engine = piEngineForSpec({ provider: id, id: MODEL.id, thinkingLevel: "off" }, true, undefined, () => "none");
+			const failure = await subagentSummarizer("Summarise.", engine).then(() => null, (err: unknown) => err);
+			assert.ok(failure instanceof SummaryFailedError);
+			assert.ok(failure.usage.output > 0, "the usage the provider reported");
+		} finally {
+			piModels().deleteProvider(id);
+		}
+	});
+
+	it("a blank text summary after a prefix step records both steps; with no reported usage nothing is recorded", async () => {
+		const f = fixture("attempt blank text");
+		const { deps } = depsFor(f.chatId, f.captured, { summarize: async () => ({ summary: "  ", usage: usage(1_000, 3) }) },
+			reply("Let's continue.", "stop", usage(10, 20, 50_000)));
+		await ensureCompacted(deps, f.chatId);
+		assert.deepEqual(stepsOf(f.chatId), [[10, 20, 50_000], [1_000, 3, 0]]);
+
+		const g = fixture("attempt nothing reported");
+		const quiet = depsFor(g.chatId, g.captured, {
+			summarize: async () => ({ summary: "", usage: zeroUsage() }),
+			summarizePrefix: async () => { throw new Error("offline fixture"); },
+		});
+		await ensureCompacted(quiet.deps, g.chatId);
+		assert.equal(chatStore.getChat(g.chatId)!.turns?.length ?? 0, 0);
+	});
+});
+
+// ── the deadline ────────────────────────────────────────────────────────────
+
+describe("the prefix summary deadline", () => {
+	/** A prefix summarizer that settles only when its signal aborts. */
+	const untilAborted = (seen: AbortSignal[]) => async (request: PrefixSummaryRequest) => {
+		seen.push(request.signal);
+		await new Promise<void>((resolve) => request.signal.addEventListener("abort", () => resolve()));
+		return withUsage(fauxAssistantMessage("", { stopReason: "aborted" }), usage(0, 5, 50_000));
+	};
+
+	it(`aborts the request after ${PREFIX_SUMMARY_DEADLINE_MS / 1_000} seconds and falls back to the text call`, async (t) => {
+		assert.equal(PREFIX_SUMMARY_DEADLINE_MS, 180_000);
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const f = fixture("deadline text");
+		const seen: AbortSignal[] = [];
+		const { deps, calls } = depsFor(f.chatId, f.captured, { summarizePrefix: untilAborted(seen) });
+		const running = ensureCompacted(deps, f.chatId);
+		await tick();
+		assert.equal(seen.length, 1);
+		t.mock.timers.tick(PREFIX_SUMMARY_DEADLINE_MS - 1);
+		assert.equal(seen[0]!.aborted, false);
+		t.mock.timers.tick(1);
+		assert.equal(seen[0]!.aborted, true);
+		await running;
+		assert.equal(calls.text.length, 1);
+		assert.ok(summaryOf(f.chatId).endsWith("TEXT SUMMARY"));
+		assert.deepEqual(stepsOf(f.chatId), [[0, 5, 50_000], [1_000, 100, 0]]);
+	});
+
+	it("under requirePrefix, an aborted request ends without a marker and records its usage", async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const f = fixture("deadline require prefix");
+		const seen: AbortSignal[] = [];
+		const { deps, calls } = depsFor(f.chatId, f.captured, { summarizePrefix: untilAborted(seen), requirePrefix: true, prefixSummary: false });
+		const running = ensureCompacted(deps, f.chatId);
+		await tick();
+		t.mock.timers.tick(PREFIX_SUMMARY_DEADLINE_MS);
+		await running;
+		assert.equal(calls.text.length, 0);
+		const record = chatStore.getChat(f.chatId)!;
+		assert.equal(activeCompactionOf(record.messages), null);
+		assert.deepEqual(record.turns?.map((turn) => turn.kind), ["compaction-attempt"]);
+		assert.deepEqual(stepsOf(f.chatId), [[0, 5, 50_000]]);
+	});
+
+	it("the production prefix summarizer passes the deadline signal to the stream", async () => {
+		const f = fixture("deadline signal on the wire");
+		const signals: Array<AbortSignal | undefined> = [];
+		const engine = { model: MODEL, level: "high", streamFn: ((m, c, options) => {
+			signals.push(options?.signal);
+			faux.setResponses([fauxAssistantMessage(SUMMARY)]);
+			return faux.streamSimple(m, c, options);
+		}) as StreamFunction };
+		const { deps } = depsFor(f.chatId, f.captured, { engine: engine as never, summarizePrefix: undefined });
+		await ensureCompacted(deps, f.chatId);
+		assert.equal(signals.length, 1);
+		assert.ok(signals[0] instanceof AbortSignal);
+		assert.ok(summaryOf(f.chatId).endsWith(SUMMARY));
+	});
+});
+
+// ── the opt-in setting ──────────────────────────────────────────────────────
+
+describe("the prefixSummary setting", () => {
+	it("off, the turn-start gate and the settle kick use the text call; on, both use the prefix", async () => {
+		for (const prefixSummary of [false, true]) {
+			const gate = fixture(`setting gate ${prefixSummary}`);
+			assert.equal(await pathOf(gate.chatId, gate.captured, { prefixSummary }), prefixSummary ? "prefix" : "text", `gate ${prefixSummary}`);
+			const kick = fixture(`setting kick ${prefixSummary}`);
+			const { deps, calls } = depsFor(kick.chatId, kick.captured, { prefixSummary });
+			kickCompaction(() => deps, kick.chatId);
+			await awaitCompaction(kick.chatId);
+			assert.equal(calls.prefix.length, prefixSummary ? 1 : 0, `kick ${prefixSummary}`);
+			assert.equal(calls.text.length, prefixSummary ? 0 : 1, `kick ${prefixSummary}`);
+		}
+	});
+
+	it("off, idle compaction (requirePrefix) still uses the prefix", async () => {
+		const f = fixture("setting idle");
+		const { deps, calls } = depsFor(f.chatId, f.captured, { prefixSummary: false, requirePrefix: true });
+		kickCompaction(() => deps, f.chatId);
+		await awaitCompaction(f.chatId);
+		assert.equal(calls.prefix.length, 1);
+		assert.equal(calls.text.length, 0);
 	});
 });
 
@@ -758,7 +1074,7 @@ describe("the structural guard against a real Agent turn", () => {
 		const { deps, calls } = depsFor(chat.id, undefined, {
 			engine: { model: MODEL, level: "off" } as never,
 			lastRequest: () => lastRequestOf(chat.id),
-			now: () => captured.dispatchedAt + 1_000,
+			now: () => captured.sentAt + 1_000,
 		});
 		await ensureCompacted(deps, chat.id);
 		assert.equal(calls.prefix.length, 1);
@@ -776,7 +1092,7 @@ describe("the structural guard against a real Agent turn", () => {
 		const replayed = calls.prefix[0]!.options as Record<string, unknown>;
 		assert.deepEqual(Object.keys(replayed).sort(), ["identity", "sessionId", "transport"]);
 		assert.equal(replayed.sessionId, chat.id);
-		assert.equal(replayed.identity, streamed[1]!.options!.identity);
+		assert.deepEqual(replayed.identity, streamed[1]!.options!.identity);
 	});
 
 	it("a question pose that ends the run leaves the pose and its result after the captured reply", async () => {
@@ -802,12 +1118,60 @@ describe("the structural guard against a real Agent turn", () => {
 		const { deps, calls } = depsFor(chat.id, undefined, {
 			engine: { model: MODEL, level: "off" } as never,
 			lastRequest: () => lastRequestOf(chat.id),
-			now: () => captured.dispatchedAt + 1_000,
+			now: () => captured.sentAt + 1_000,
 		});
 		await ensureCompacted(deps, chat.id);
 		assert.equal(calls.prefix.length, 1);
 		const sent = calls.prefix[0]!.context.messages;
 		assert.deepEqual(sent.slice(captured.context.messages.length).map((message) => message.role), ["assistant", "toolResult", "user"]);
+	});
+
+	it("a question still waiting after persistence is described as waiting in the summary request only", async () => {
+		const chat = chatStore.createChat("real agent waiting question");
+		const saved: LhMessage[] = [big("u1"), assistant("a1"), big("u2"), assistant("a2")];
+		chatStore.saveMessages(chat.id, saved);
+		const question = "explain";
+		assert.ok((QUESTION_TOOLS as readonly string[]).includes(question));
+		const args = { type: "check", nodeId: "n", question: "Explain the slope.", correctAnswer: "The limit of secants." };
+		faux.setResponses([fauxAssistantMessage([fauxText("A question for you."), fauxToolCall(question, args, { id: "ask-1" })], { stopReason: "toolUse" })]);
+		const agent = createTeacherAgent(undefined, {
+			engine: { model: MODEL, level: "off", streamFn: captureRequests(chat.id, faux.streamSimple, () => ({ retention: undefined, level: "off" })) },
+			chatId: chat.id,
+			messages: saved as never,
+			tools: { [question]: { name: question, label: question, description: "fixture", parameters: Type.Object({}),
+				execute: async () => ({ content: [{ type: "text", text: "Question posed." }], details: {} }) } },
+		});
+		await agent.prompt({ ...big("u3"), id: "u3" } as never);
+		await tick();
+		// The production persistence path: the settled turn messages, without the
+		// agent's leading system message, appended after the saved history.
+		const turnMessages = agent.state.messages.filter((message) => message.role !== "system");
+		persistTurn(chatStore, chat.id, saved.length, turnMessages, false);
+		const record = chatStore.getChat(chat.id)!.messages;
+		assert.equal(record.at(-1)!.role, "assistant", "persistence dropped the question acknowledgement");
+		const interrupted = { type: "text", text: INTERRUPTED_TEXT };
+		assert.deepEqual((toLlmMessages(record).at(-1) as Message & { role: "toolResult" }).content, [interrupted], "ordinary turns still read the interrupted result");
+
+		const captured = lastRequestOf(chat.id)!;
+		assert.ok(captured);
+		const prefix = structuredClone(captured.context.messages);
+		const { deps, calls } = depsFor(chat.id, undefined, {
+			engine: { model: MODEL, level: "off" } as never,
+			lastRequest: () => lastRequestOf(chat.id),
+			now: () => captured.sentAt + 1_000,
+		});
+		await ensureCompacted(deps, chat.id);
+		assert.equal(calls.prefix.length, 1);
+		const sent = calls.prefix[0]!.context.messages;
+		assert.deepEqual(sent.slice(0, prefix.length), prefix, "the captured prefix is unchanged");
+		const tail = sent.slice(prefix.length);
+		assert.deepEqual(tail.map((message) => message.role), ["assistant", "toolResult", "user"]);
+		const result = tail[1] as Message & { role: "toolResult" };
+		assert.equal(result.toolCallId, "ask-1");
+		assert.deepEqual(result.content, [{ type: "text", text: QUESTION_WAITING_TEXT }]);
+		assert.equal(QUESTION_WAITING_TEXT, "This question is still waiting for the learner's answer.");
+		assert.deepEqual((toLlmMessages(chatStore.getChat(chat.id)!.messages).at(-1) as Message & { role: "toolResult" }).content, [interrupted],
+			"the saved record's projection is unchanged");
 	});
 });
 
@@ -855,7 +1219,7 @@ describe("the Anthropic Messages payload of a captured request and its prefix re
 		const options: SimpleStreamOptions = { sessionId: chat.id, identity: { attribution: { name: "Fixture", url: "https://fixture.invalid" } } };
 		await engineStream(model, context, options).result();
 		const captured: LastRequest = {
-			model, context, options, dispatchedAt: T0, expiresAt: T0 + SHORT_MS, modelId: `${model.provider}:${model.id}`,
+			model, context, options, dispatchedAt: T0, sentAt: T0, lifetimeMs: SHORT_MS, expiresAt: T0 + SHORT_MS, modelId: `${model.provider}:${model.id}`,
 			retention: "short", level, reply: projection[7] as AssistantMessage,
 		};
 		const { deps } = depsFor(chat.id, captured, {
@@ -918,7 +1282,7 @@ describe("cache retention on each path's wire", () => {
 				// kick does not skip them under NODE_ENV=test.
 				kickCompaction(() => ({
 					chatStore, engine, textSummaryEngine, modelId: `${id}:${MODEL.id}`, kind: "teach", thresholdTokens: 40_000, systemPromptTokens: 100,
-					cacheRetention: () => "long", lastRequest: () => (warm ? captured : undefined), now: () => T0 + 60_000,
+					cacheRetention: () => "long", prefixSummary: true, lastRequest: () => (warm ? captured : undefined), now: () => T0 + 60_000,
 				}), f.chatId);
 				await awaitCompaction(f.chatId);
 				const call = seen.at(-1)!;
