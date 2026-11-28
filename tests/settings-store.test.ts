@@ -26,6 +26,7 @@ const { SETTINGS_FILE } = await import("../config.ts");
 const { readSettings, writeSettings } = await import("../src/store/settings.ts");
 const { resolveSettings } = await import("../src/core/settings-resolution.ts");
 const { parseCompactionSettingsBody, parseAppearanceSettingsBody } = await import("../src/server/settings-body.ts");
+const { PUT } = await import("../app/api/settings/[section]/route.ts");
 
 after(() => fs.rmSync(directory, { recursive: true, force: true }));
 
@@ -34,6 +35,64 @@ afterEach(() => {
 });
 
 describe("the settings store", () => {
+	it("idle cache settings default off, with a 30 minute window and an 80,000 token idle threshold", () => {
+		const resolved = resolveSettings(null);
+		assert.deepEqual(resolved.cacheWarming, { enabled: false, windowMinutes: 30 });
+		assert.equal(resolved.compaction.idleCompaction, false);
+		assert.equal(resolved.compaction.idleThresholdTokens, 80_000);
+		writeSettings({ version: 1, compaction: { thresholdTokens: 120_000 } });
+		const older = resolveSettings(readSettings());
+		assert.deepEqual(older.cacheWarming, { enabled: false, windowMinutes: 30 }, "a record without the section resolves to the defaults");
+		assert.equal(older.compaction.idleCompaction, false);
+		assert.equal(older.compaction.idleThresholdTokens, 80_000);
+	});
+
+	it("the sanitizer clamps and rounds the window, floors the idle threshold and drops invalid values", () => {
+		const cases: Array<[unknown, unknown]> = [
+			[{ enabled: true, windowMinutes: 44.6 }, { enabled: true, windowMinutes: 45 }],
+			[{ windowMinutes: 1 }, { windowMinutes: 5 }],
+			[{ windowMinutes: 500 }, { windowMinutes: 120 }],
+			[{ enabled: "true", windowMinutes: "30" }, {}],
+			[{ windowMinutes: null }, {}],
+		];
+		for (const [cacheWarming, stored] of cases) {
+			fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ version: 1, cacheWarming }));
+			assert.deepEqual(readSettings()?.cacheWarming, stored, JSON.stringify(cacheWarming));
+		}
+		fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ version: 1, cacheWarming: "on" }));
+		assert.equal(readSettings()?.cacheWarming, "on", "a non-object section rides along as an unknown value");
+		assert.deepEqual(resolveSettings(readSettings()).cacheWarming, { enabled: false, windowMinutes: 30 });
+		for (const [compaction, stored] of [
+			[{ idleCompaction: true, idleThresholdTokens: 90_000.9 }, { idleCompaction: true, idleThresholdTokens: 90_000 }],
+			[{ idleThresholdTokens: 1_000 }, { idleThresholdTokens: 32_000 }],
+			[{ idleCompaction: "yes", idleThresholdTokens: -5 }, {}],
+		] as const) {
+			fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ version: 1, compaction }));
+			assert.deepEqual(readSettings()?.compaction, stored, JSON.stringify(compaction));
+		}
+	});
+
+	it("each section's PUT stores the idle cache settings and leaves the other section alone", async () => {
+		const put = (section: string, body: unknown) => PUT(new Request(`http://localhost/api/settings/${section}`, { method: "PUT", body: JSON.stringify(body) }), { params: Promise.resolve({ section }) });
+		let response = await put("cacheWarming", { enabled: true, windowMinutes: 15 });
+		assert.equal(response.status, 200, await response.clone().text());
+		response = await put("compaction", { thresholdTokens: 120_000, idleCompaction: true, idleThresholdTokens: 60_000 });
+		assert.equal(response.status, 200, await response.clone().text());
+		assert.deepEqual(readSettings()?.cacheWarming, { enabled: true, windowMinutes: 15 });
+		assert.deepEqual(readSettings()?.compaction, { thresholdTokens: 120_000, idleCompaction: true, idleThresholdTokens: 60_000 });
+		const resolved = resolveSettings(readSettings());
+		assert.deepEqual(resolved.cacheWarming, { enabled: true, windowMinutes: 15 });
+		assert.equal(resolved.compaction.idleThresholdTokens, 60_000);
+		response = await put("cacheWarming", { windowMinutes: 200 });
+		assert.equal(response.status, 400);
+		assert.match((await response.json()).error, /between 5 and 120/);
+		assert.deepEqual(readSettings()?.cacheWarming, { enabled: true, windowMinutes: 15 }, "a rejected PUT changes nothing");
+		response = await put("cacheWarming", {});
+		assert.equal(response.status, 200);
+		assert.deepEqual(readSettings()?.cacheWarming, {}, "replace-whole: absent fields return to the defaults");
+		assert.deepEqual(readSettings()?.compaction, { thresholdTokens: 120_000, idleCompaction: true, idleThresholdTokens: 60_000 });
+	});
+
 	it("persists worker concurrency, drops invalid disk values, and resets to 8 when unset", () => {
 		writeSettings({ version: 1, agent: { workerRequestConcurrency: 29, tools: { research: false } } });
 		assert.deepEqual(readSettings()?.agent, { workerRequestConcurrency: 29, tools: { research: false } });

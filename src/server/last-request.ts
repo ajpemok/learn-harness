@@ -11,6 +11,9 @@
  * readable while a newer request is in flight, and an older reply cannot
  * publish over a newer request.
  *
+ * Only requests on a route in `cacheReplayRoute` are kept. Any other request
+ * deletes the chat's entry.
+ *
  * The entry holds references to the context and the reply, not copies. The
  * agent loop builds a new context object for every request, and the agent's
  * `convertToLlm` (`toLlmMessages`) returns a new message array each time.
@@ -85,6 +88,12 @@ export function replayOptions(options: SimpleStreamOptions | undefined): SimpleS
 	return Object.keys(kept).length ? (kept as SimpleStreamOptions) : undefined;
 }
 
+/** Routes whose prompt cache this app replays against: the direct Anthropic
+ *  provider on the Anthropic Messages API. */
+export function cacheReplayRoute(model: Model<Api>): boolean {
+	return model.provider === "anthropic" && model.api === "anthropic-messages";
+}
+
 interface Entry {
 	request: Omit<LastRequest, "reply">;
 	/** Set when the reply published the entry. */
@@ -123,9 +132,9 @@ export function captureRequests(chatId: string, streamFn: StreamFunction, engine
 		const { retention, level } = engineState();
 		const lifetime = getPromptCacheTtlMs(model, { cacheRetention: retention });
 		const stream = streamFn(model, context, options);
-		if (lifetime === undefined) {
-			// No cache entry the replay could read: unknown lifetime or
-			// retention "none".
+		if (lifetime === undefined || !cacheReplayRoute(model)) {
+			// No cache entry the replay could read: unknown lifetime,
+			// retention "none", or a route outside the allowlist.
 			entries().delete(chatId);
 			return stream;
 		}
@@ -165,6 +174,16 @@ export function lastRequestOf(chatId: string, now = Date.now()): LastRequest | u
 		return undefined;
 	}
 	return entry.reply ? { ...entry.request, reply: entry.reply } : undefined;
+}
+
+/** After a refresh of the chat's cache entry succeeded, move the published
+ * entry's send time to the refresh's and its expiry forward by the same
+ * lifetime. Does nothing when the chat has no published entry. */
+export function refreshLastRequest(chatId: string, dispatchedAt: number): void {
+	const entry = entries().get(chatId);
+	if (!entry?.reply) return;
+	const lifetime = entry.request.expiresAt - entry.request.dispatchedAt;
+	entry.request = { ...entry.request, dispatchedAt, expiresAt: dispatchedAt + lifetime };
 }
 
 /** Forget the chat's captured request. */

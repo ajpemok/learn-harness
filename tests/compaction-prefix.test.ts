@@ -44,7 +44,7 @@ globalThis.fetch = async () => { throw new Error("CLOSED: unexpected network req
 const { chatStore } = await import("../src/store/chats.ts");
 const { ensureCompacted, kickCompaction, awaitCompaction, PREFIX_SUFFIX_BLOCK_LIMIT } = await import("../src/server/compaction.ts");
 import type { CompactionDeps, PrefixSummaryRequest } from "../src/server/compaction.ts";
-const { captureRequests, lastRequestOf, clearLastRequest } = await import("../src/server/last-request.ts");
+const { cacheReplayRoute, captureRequests, lastRequestOf, clearLastRequest, refreshLastRequest } = await import("../src/server/last-request.ts");
 import type { EngineRequestState, LastRequest } from "../src/server/last-request.ts";
 const { deleteChatSession } = await import("../src/server/chats.ts");
 const { activeCompactionOf, buildPrefixCompactionInstruction, newCompactionMarker, newUserMessage, SUMMARY_HEADINGS, toLlmMessages } = await import("../src/core/index.ts");
@@ -63,9 +63,13 @@ after(() => {
 // ── fixtures ────────────────────────────────────────────────────────────────
 
 const faux = createFauxCore({});
+// The capture keeps only the direct Anthropic route. Adaptive thinking keeps a
+// replay with reasoning on the cached prefix.
 const MODEL: Model<Api> = {
 	...faux.getModel(),
-	provider: "prefix-fixture",
+	provider: "anthropic",
+	api: "anthropic-messages",
+	compat: { forceAdaptiveThinking: true },
 	id: "chat-model",
 	promptCache: { short: 300, long: 3_600 },
 	cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
@@ -196,6 +200,48 @@ describe("captureRequests", () => {
 		assert.ok(lastRequestOf(chatId));
 		await captureOne(chatId, good(), { retention: "none", level: "high" });
 		assert.equal(lastRequestOf(chatId), undefined, "retention none");
+	});
+
+	it("stores nothing off the direct Anthropic Messages route, and deletes the earlier entry", async () => {
+		assert.equal(cacheReplayRoute(MODEL), true);
+		const routes: Array<[string, Partial<Model<Api>>]> = [
+			["another API provider", { provider: "openai", api: "openai-responses" }],
+			["another provider on the Anthropic Messages API", { provider: "openrouter", api: "anthropic-messages" }],
+			["the Anthropic provider on another API", { api: "openai-completions" }],
+			["the ChatGPT subscription", { provider: "chatgpt", api: "openai-codex-responses" }],
+			["a native subscription serving Claude", { provider: "github-copilot-subscription", api: "anthropic-messages" }],
+			["the Claude Code CLI", { provider: "claude-code" }],
+		];
+		for (const [label, route] of routes) {
+			const chatId = `capture-route-${label}`;
+			const model = { ...MODEL, ...route } as Model<Api>;
+			assert.equal(cacheReplayRoute(model), false, label);
+			await captureOne(chatId, good());
+			assert.ok(lastRequestOf(chatId), label);
+			await captureOne(chatId, good(), undefined, model);
+			assert.equal(lastRequestOf(chatId), undefined, label);
+		}
+	});
+
+	it("a refresh moves a published entry's send time and expiry forward by the same lifetime", async () => {
+		const chatId = "capture-refresh";
+		refreshLastRequest(chatId, T0);
+		assert.equal(lastRequestOf(chatId), undefined, "no entry: no effect");
+		const { fn, streams } = handStream();
+		captureRequests(chatId, fn, () => ({ retention: undefined, level: "high" }))(MODEL, normalizeContext({ messages: [] }));
+		const pendingAt = Date.now() + 60_000;
+		refreshLastRequest(chatId, pendingAt);
+		streams[0]!.end(good());
+		await tick();
+		const published = lastRequestOf(chatId)!;
+		assert.notEqual(published.dispatchedAt, pendingAt, "a pending entry is not moved");
+		const later = published.dispatchedAt + 200_000;
+		refreshLastRequest(chatId, later);
+		const moved = lastRequestOf(chatId, later)!;
+		assert.equal(moved.dispatchedAt, later);
+		assert.equal(moved.expiresAt, later + SHORT_MS);
+		assert.equal(moved.reply, published.reply);
+		assert.equal(moved.context, published.context);
 	});
 
 	it("a pending request is not readable; a finished reply with cache tokens publishes it", async () => {
@@ -357,7 +403,7 @@ describe("compaction summary path eligibility", () => {
 		f = fixture("1 no dependency");
 		assert.equal(await pathOf(f.chatId, f.captured, { lastRequest: undefined }), "text");
 		f = fixture("1 model");
-		assert.equal(await pathOf(f.chatId, { ...f.captured, modelId: "prefix-fixture:other-model" }), "text");
+		assert.equal(await pathOf(f.chatId, { ...f.captured, modelId: "anthropic:other-model" }), "text");
 	});
 
 	it("2. a retention change in either direction uses the text path", async () => {
@@ -388,7 +434,7 @@ describe("compaction summary path eligibility", () => {
 
 	it("4. a thinking model whose replay Pi cannot keep cached uses the text path", async () => {
 		// Budget-based Anthropic thinking: Pi derives the budget from max tokens.
-		const budgetModel = { ...MODEL, api: "anthropic-messages" } as Model<Api>;
+		const budgetModel = { ...MODEL, compat: undefined } as Model<Api>;
 		let f = fixture("4 budget thinking", { model: budgetModel });
 		assert.equal(await pathOf(f.chatId, f.captured, { engine: { model: budgetModel, level: "high" } as never }), "text");
 		// The engine sends no reasoning when the level is off.

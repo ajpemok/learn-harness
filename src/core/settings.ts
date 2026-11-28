@@ -513,6 +513,22 @@ export interface CompactionSettings {
 	/** Use saved output usage for replayable same-model Responses reasoning.
 	 *  Absent = false: preserve the original readable-content heuristic. */
 	includeReasoning?: boolean;
+	/** Summarise an idle session through the cached prefix shortly before
+	 *  its prompt cache entry expires. Absent = false. */
+	idleCompaction?: boolean;
+	/** The projected context size above which idle compaction runs.
+	 *  Floored at COMPACTION_THRESHOLD_FLOOR. */
+	idleThresholdTokens?: number;
+}
+
+/** Idle prompt cache warming: replay the session's last request with a
+ *  one-token output cap shortly before its cache entry expires, for up to
+ *  `windowMinutes` after the last real turn. */
+export interface CacheWarmingSettings {
+	/** Absent = false. */
+	enabled?: boolean;
+	/** Whole minutes, clamped to CACHE_WARMING_WINDOW_MINUTES_MIN..MAX. */
+	windowMinutes?: number;
 }
 
 /** THE record. Every section optional (delta); unknown top-level keys are
@@ -531,6 +547,7 @@ export interface UserSettings {
 	appearance?: AppearanceSettings;
 	graph?: GraphSettings;
 	compaction?: CompactionSettings;
+	cacheWarming?: CacheWarmingSettings;
 	[key: string]: unknown;
 }
 
@@ -564,6 +581,7 @@ export interface FactorySettings {
 	};
 	graph: Required<GraphSettings>;
 	compaction: Required<CompactionSettings>;
+	cacheWarming: Required<CacheWarmingSettings>;
 }
 
 export const FACTORY_SETTINGS: FactorySettings = {
@@ -585,7 +603,8 @@ export const FACTORY_SETTINGS: FactorySettings = {
 		mdRendering: { headingWeight: 900, boldColor: null, italicColor: null },
 	},
 	graph: { enabled: true, rendering: true, extractionChunkTokens: 4096 },
-	compaction: { thresholdTokens: 150_000, includeReasoning: false },
+	compaction: { thresholdTokens: 150_000, includeReasoning: false, idleCompaction: false, idleThresholdTokens: 80_000 },
+	cacheWarming: { enabled: false, windowMinutes: 30 },
 };
 
 /** The chunk budget's validated floor (GraphSettings.extractionChunkTokens
@@ -887,6 +906,28 @@ function sanitizeCompaction(raw: Record<string, unknown>): CompactionSettings {
 	if (typeof rawTokens === "number" && Number.isFinite(rawTokens) && rawTokens > 0) {
 		out.thresholdTokens = Math.max(COMPACTION_THRESHOLD_FLOOR, Math.floor(rawTokens));
 	}
+	const idleCompaction = boolOrDrop(raw.idleCompaction);
+	if (idleCompaction !== undefined) out.idleCompaction = idleCompaction;
+	const rawIdleTokens = raw.idleThresholdTokens;
+	if (typeof rawIdleTokens === "number" && Number.isFinite(rawIdleTokens) && rawIdleTokens > 0) {
+		out.idleThresholdTokens = Math.max(COMPACTION_THRESHOLD_FLOOR, Math.floor(rawIdleTokens));
+	}
+	return out;
+}
+
+/** The cache warming window's bounds in minutes. The sanitizer clamps to
+ *  them; the PUT parser rejects values outside them. */
+export const CACHE_WARMING_WINDOW_MINUTES_MIN = 5;
+export const CACHE_WARMING_WINDOW_MINUTES_MAX = 120;
+
+function sanitizeCacheWarming(raw: Record<string, unknown>): CacheWarmingSettings {
+	const out: CacheWarmingSettings = {};
+	const enabled = boolOrDrop(raw.enabled);
+	if (enabled !== undefined) out.enabled = enabled;
+	const minutes = raw.windowMinutes;
+	if (typeof minutes === "number" && Number.isFinite(minutes)) {
+		out.windowMinutes = clamp(Math.round(minutes), CACHE_WARMING_WINDOW_MINUTES_MIN, CACHE_WARMING_WINDOW_MINUTES_MAX);
+	}
 	return out;
 }
 
@@ -936,6 +977,9 @@ export function sanitizeUserSettings(raw: unknown): UserSettings | null {
 	}
 	if (r.compaction !== undefined && r.compaction !== null && typeof r.compaction === "object") {
 		out.compaction = sanitizeCompaction(r.compaction as Record<string, unknown>);
+	}
+	if (r.cacheWarming !== null && typeof r.cacheWarming === "object" && !Array.isArray(r.cacheWarming)) {
+		out.cacheWarming = sanitizeCacheWarming(r.cacheWarming as Record<string, unknown>);
 	}
 	// Unknown top-level keys ride along untouched (forward-compat). One
 	// known-DEAD key is stripped instead of riding: `chat` (the old

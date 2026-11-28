@@ -66,7 +66,7 @@ Under **Settings → Agent → Models → Show advanced settings**, each Strong/
 
 These are **provider-dependent preferences**, not fixed-duration or cache-hit promises. Some adapters ignore them, subscription transports may omit them, and custom endpoints may reject unsupported parameters. LearnHarness does not retry with a different preference.
 
-Sessions inherit Strong's retention preference while keeping their own model choices. Background roles inherit their assigned slot's preference, even with a model override. A compaction summary sent on the conversation's cached prefix uses the conversation preference. A compaction summary sent as text uses `none`; see [Compaction Summary Requests](#compaction-summary-requests). Changes apply at the next model request, including an existing loop, without altering an in-flight call or issuing warm-up calls. Explicit choices override Pi's retention environment preference; Pi default removes the explicit choice.
+Sessions inherit Strong's retention preference while keeping their own model choices. Background roles inherit their assigned slot's preference, even with a model override. A compaction summary sent on the conversation's cached prefix uses the conversation preference. A compaction summary sent as text uses `none`; see [Compaction Summary Requests](#compaction-summary-requests). Changes apply at the next model request, including an existing loop, without altering an in-flight call. A session whose last request used another retention is not warmed while idle; see [Idle Cache Policy](#idle-cache-policy). Explicit choices override Pi's retention environment preference; Pi default removes the explicit choice.
 
 For supported Anthropic routes, Short/Long map to five minutes/one hour, with cache writes costing 1.25×/2× ordinary input; reads use discounted cache-read pricing. Longer retention can help across pauses but cost more for a single call or short job. Other providers differ. Consult [Anthropic caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) and [OpenAI caching](https://developers.openai.com/api/docs/guides/prompt-caching) for current mappings/prices.
 
@@ -103,12 +103,15 @@ On a miss the provider bills the whole context as a cache write, which costs mor
 
 [`server/last-request.ts`](../src/server/last-request.ts) keeps at most one request per chat: the latest one the teaching agent sent.
 Sub-agents, side chats and image preparation are not recorded.
+It keeps only requests to the direct Anthropic provider (`anthropic`) on the Anthropic Messages API, the route `cacheReplayRoute` accepts.
+A request on any other route deletes the chat's entry, so other API providers, OpenRouter's Claude models, subscription connections, the Claude Code CLI and custom endpoints always use the text request.
 At dispatch it reads the retention and thinking level the conversation engine applies, and asks Pi's `getPromptCacheTtlMs` for the cache lifetime.
 With no lifetime (an unknown lifetime, or retention `none`) it keeps nothing for the chat.
 Otherwise the request is pending, and nothing can read it.
 It becomes readable only when its reply stops with neither `error` nor `aborted` and reports cache read or cache write tokens; any other reply deletes it.
 A newer request replaces the chat's entry at once, so an older entry is never readable while a newer request is in flight, and an older reply cannot publish.
 An entry expires at its send time plus the cache lifetime.
+A successful idle cache refresh moves the send time to the refresh's and the expiry forward by the same lifetime.
 A read deletes an expired entry, every new request deletes all expired entries, and deleting a session deletes its entry.
 
 The entry keeps only request options that are plain data, change the provider request, and are not supplied by the engine: `sessionId`, `transport`, `thinkingBudgets`, `identity`, `headers`, `metadata`, `maxTokens`, `temperature`, `samplingParams`, `toolChoice` and `disableContinuation`.
@@ -143,6 +146,88 @@ The text request's step follows when it ran.
 When no marker is saved, no usage is recorded.
 A cached-prefix reply that reports no cache read tokens logs a warning naming the chat, so a cache miss is visible in the server log.
 After the marker is saved, the chat's entry is cleared, because the next conversation request starts from the summary.
+
+### Idle Cache Policy
+
+A prompt cache entry expires a fixed time after its last use: five minutes or one hour on Anthropic.
+When a learner pauses for longer, the next turn writes the whole context to the cache again at cache-write price.
+Two optional behaviours act shortly before expiry while a session is idle.
+Both are off by default, and both sit under **Settings → Agent → Context**, below the reasoning estimate switch.
+
+| Setting | Key | Default | Effect |
+| --- | --- | --- | --- |
+| Keep Prompt Cache Warm While Idle | `cacheWarming.enabled` | Off | Replays the session's last request with a one-token output cap, so the provider refreshes the entry. Each refresh costs a cache read of the context. |
+| Keep Warm For (Minutes) | `cacheWarming.windowMinutes` | 30 | Warming stops this many minutes after the last real turn request. Whole minutes from 5 to 120. |
+| Compact Before Cache Expires | `compaction.idleCompaction` | Off | Summarises the session on the cached prefix while the entry is alive, so a later cold resume starts from a small context. |
+| Idle Compaction Threshold | `compaction.idleThresholdTokens` | 80,000 | Idle compaction runs only when the projected context is above this many tokens. At least 32,000. |
+
+With both on, a session is warmed until the window ends and is then compacted once.
+The sanitiser clamps a stored window to 5 to 120 and rounds it, and floors a stored threshold at 32,000.
+The settings PUT rejects values outside those bounds.
+
+Both behaviours read the capture described under [Compaction Summary Requests](#compaction-summary-requests), so they run only on the direct Anthropic Messages route.
+[`server/cache-idle.ts`](../src/server/cache-idle.ts) holds one record per chat: its timer, the send time of the last real turn request and the abort controller of a refresh in flight.
+
+#### When the Timer Fires
+
+When a turn settles, the server reads the chat's capture.
+It sets one timer at Pi's refresh moment (`getCacheWarmingDelayMs`): 90% of the cache lifetime, at least ten seconds before expiry.
+That is 270 seconds for a five-minute entry and 54 minutes for a one-hour entry.
+It records the capture's send time as the last real turn's.
+With no capture, or when that moment has already passed, it sets no timer.
+
+Accepting a turn's input clears the chat's timer and aborts a refresh in flight, before the turn-start compaction gate.
+Deleting the session does the same, and server shutdown clears every timer and aborts every refresh.
+
+When the timer fires, each of these stops the policy for the session until the next turn settles:
+
+1. The chat has no live capture.
+2. A turn is running or a compaction is in flight.
+3. No window has the app open, counted as open `/api/events` subscriptions.
+4. The conversation no longer resolves, resolves to a model other than the captured one, or its connection does not allow background use.
+
+#### The Refresh Request
+
+The server reads the settings again and sends a refresh when all of these hold:
+
+- Warming is on.
+- The last real turn request was sent less than the window ago.
+- The engine would apply the retention and the thinking level the captured request used.
+- Pi's `isCacheWarmingReplayable` accepts the options the engine would send.
+- Pi's `evaluateCacheWarming` has prices for the model at the reply's prompt size: fresh input plus cache read plus cache write.
+
+The policy does not use Pi's warm-or-stop estimate of expected savings.
+
+The refresh sends the captured model and context unchanged through the conversation engine, with Pi's `getCacheWarmingRequestOptions`: the captured options with `maxTokens: 1`, `disableContinuation: true` and no retries.
+The engine adds authentication, the retention preference and reasoning, as it does for the cached-prefix summary request.
+When the reply reports any input, output, cache read or cache write tokens, the server saves its usage as a `cache-refresh` entry keyed to the saved record's last assistant message.
+Session stats counts these entries under **Cache refreshes**.
+
+A refresh succeeds when its reply stops with neither `error` nor `aborted` and reports cache read tokens.
+The capture's send time then moves to the refresh's, its expiry moves forward by the same lifetime, and the next timer is set from the refresh.
+Any other outcome is a miss: the provider wrote the context to the cache again at full price, or the request failed.
+On a miss the server logs a warning naming the chat, deletes the capture and stops, and no idle compaction follows.
+A refresh that a new turn aborts records its usage when it reported any, and stops without a warning.
+
+#### Idle Compaction
+
+When a refresh condition fails and idle compaction is on, the server compacts once if the projected context is above the idle threshold.
+The estimate is the one the settle kick uses.
+The compaction uses the settle kick's dependencies, with two changes: the trigger is the smaller of the idle threshold and the effective compaction threshold, and `requirePrefix` is set.
+With `requirePrefix`, compaction summarises only when the cached-prefix request can be built, which is when conditions 1 to 9 above hold.
+Otherwise nothing is summarised, no compaction status is announced and the record is unchanged.
+Once the cached-prefix request is sent, an unusable reply still falls back to the text request.
+Idle compaction joins the in-flight registry the settle kick uses, so the next turn-start gate waits for it.
+Nothing is scheduled after it.
+
+#### Limits
+
+Nothing here guarantees a cache hit.
+A provider can evict an entry early or send a request to another server, and the refresh or the summary request then misses at cache-write price.
+Warming spends money while the learner is away: one cache read of the context per refresh, every 4.5 minutes on five-minute retention.
+The warm window caps that spending.
+Warming also stops at the first check after the last app window closes.
+Idle compaction spends one summary request on a session that may never resume.
 
 ### Optional reasoning-aware estimates (OpenAI Responses only)
 
@@ -188,7 +273,7 @@ synthetic summary and saved usage; it does not measure real provider input.
 
 ### Implementation references
 
-Implementation: [`server/compaction.ts`](../src/server/compaction.ts), [`server/last-request.ts`](../src/server/last-request.ts), [`context-usage.ts`](../src/core/context-usage.ts), [`server/pricing.ts`](../src/server/pricing.ts). Regressions: `compaction-native-parity`, `compaction-prefix`, `context-usage`, `pricing-native-parity`, `subscription-usage`, and `session-cache-hit-rate` under `tests/`, plus CLI/custom-provider suites.
+Implementation: [`server/compaction.ts`](../src/server/compaction.ts), [`server/last-request.ts`](../src/server/last-request.ts), [`server/cache-idle.ts`](../src/server/cache-idle.ts), [`context-usage.ts`](../src/core/context-usage.ts), [`server/pricing.ts`](../src/server/pricing.ts). Regressions: `cache-idle`, `compaction-native-parity`, `compaction-prefix`, `context-usage`, `pricing-native-parity`, `subscription-usage`, and `session-cache-hit-rate` under `tests/`, plus CLI/custom-provider suites.
 
 ## Upstream attribution
 

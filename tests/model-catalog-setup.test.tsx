@@ -196,7 +196,7 @@ test("Agent opens with cached thinking metadata; refresh and disconnect never cl
 	installFetch(); await warm();
 	const models: ModelsSettings = { strong: { model: { provider: a.provider, id: a.id }, thinkingLevel: "low" } };
 	let changed: ModelsSettings | undefined;
-	await render(<><Reader /><AgentSection agent={undefined} models={models} graph={undefined} compaction={undefined} onSectionChange={() => true} onModelsChange={(next) => { changed = next; }} onCompactionChange={() => true} /></>);
+	await render(<><Reader /><AgentSection agent={undefined} models={models} graph={undefined} compaction={undefined} cacheWarming={undefined} onCacheWarmingChange={() => true} onSectionChange={() => true} onModelsChange={(next) => { changed = next; }} onCompactionChange={() => true} /></>);
 	await click("slot-thinking-strong"); assert.deepEqual(levels(), ["off", "low✓", "high"]);
 	assert.equal(element("slot-model-strong").textContent, "model:free▾");
 	await answer(1, catalog());
@@ -309,7 +309,7 @@ test("cache retention is hidden by default, slot-specific, resettable, and prese
 	};
 	function Settings() {
 		const [models, setModels] = React.useState(initial);
-		return <AgentSection agent={undefined} models={models} graph={undefined} compaction={undefined} onCompactionChange={() => true} onSectionChange={() => true} onModelsChange={(next) => { changes.push(next); setModels(next); }} />;
+		return <AgentSection agent={undefined} models={models} graph={undefined} compaction={undefined} cacheWarming={undefined} onCacheWarmingChange={() => true} onCompactionChange={() => true} onSectionChange={() => true} onModelsChange={(next) => { changes.push(next); setModels(next); }} />;
 	}
 	await render(<Settings />); await answer(1, catalog());
 	assert.equal(element("models-advanced").textContent, "Show advanced settings");

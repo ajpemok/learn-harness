@@ -1,0 +1,623 @@
+/**
+ * The idle cache policy (server/cache-idle.ts). Shortly before the captured
+ * request's cache entry expires, an idle session is warmed with a one-token
+ * replay or compacted on the cached prefix, and nothing happens whenever the
+ * entry cannot be shown to be there.
+ *
+ * Fake providers, an injected clock and injected timers: no network and no
+ * real waiting.
+ */
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import {
+	createAssistantMessageEventStream,
+	createFauxCore,
+	createProvider,
+	fauxAssistantMessage,
+	fauxText,
+	normalizeContext,
+	type Api,
+	type AssistantMessage,
+	type CacheRetention,
+	type Model,
+	type SimpleStreamOptions,
+	type StreamFunction,
+	type Usage,
+} from "@earendil-works/pi-ai";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+
+// Isolation before any store or runtime import.
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lh-cache-idle-"));
+const originalEnv = process.env, originalFetch = globalThis.fetch;
+process.env = { PATH: originalEnv.PATH, HOME: directory, NODE_ENV: "test", NODE_TEST_CONTEXT: originalEnv.NODE_TEST_CONTEXT, LH_DATA_DIR: directory, LH_AUTH_FILE: path.join(directory, "auth.json"), ANTHROPIC_API_KEY: "fixture" };
+fs.writeFileSync(process.env.LH_AUTH_FILE!, "{}");
+globalThis.fetch = async () => { throw new Error("CLOSED: unexpected network request"); };
+const { chatStore } = await import("../src/store/chats.ts");
+const { writeSettings } = await import("../src/store/settings.ts");
+const { awaitCompaction, compactionInFlight, kickCompaction } = await import("../src/server/compaction.ts");
+import type { CompactionDeps, PrefixSummaryRequest } from "../src/server/compaction.ts";
+const { captureRequests, clearLastRequest, lastRequestOf } = await import("../src/server/last-request.ts");
+import type { LastRequest } from "../src/server/last-request.ts";
+const { cacheIdlePending, cancelCacheIdle, scheduleCacheIdle } = await import("../src/server/cache-idle.ts");
+import type { CacheIdleHost, IdleClock } from "../src/server/cache-idle.ts";
+const { eventsResponse } = await import("../src/server/events-stream.ts");
+const { beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
+const { deleteChatSession } = await import("../src/server/chats.ts");
+const { handleChatInput } = await import("../src/server/chat-handler.ts");
+const { runningTurn } = await import("../src/server/turn-runs.ts");
+const { piModels } = await import("../src/agent/models.ts");
+import type { PiEngine } from "../src/agent/models.ts";
+const { createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
+const { subscribe } = await import("../src/core/events.ts");
+const { activeCompactionOf, newUserMessage, SUMMARY_HEADINGS, toLlmMessages } = await import("../src/core/index.ts");
+import type { LhMessage } from "../src/core/index.ts";
+
+after(() => {
+	process.env = originalEnv;
+	globalThis.fetch = originalFetch;
+	fs.rmSync(directory, { recursive: true, force: true });
+});
+
+// ── fixtures ────────────────────────────────────────────────────────────────
+
+const faux = createFauxCore({});
+// The direct Anthropic route; adaptive thinking keeps a replay with reasoning
+// on the cached prefix.
+const MODEL = {
+	...faux.getModel(),
+	provider: "anthropic",
+	api: "anthropic-messages",
+	compat: { forceAdaptiveThinking: true },
+	id: "chat-model",
+	promptCache: { short: 300, long: 3_600 },
+	cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+} as Model<Api>;
+const MODEL_ID = `${MODEL.provider}:${MODEL.id}`;
+const LAST_ASSISTANT_ID = "a-final reply";
+
+const zeroUsage = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+const usage = (input: number, output: number, cacheRead = 0, cacheWrite = 0): Usage => ({ ...zeroUsage(), input, output, cacheRead, cacheWrite, totalTokens: input + output + cacheRead + cacheWrite });
+const CACHED = () => usage(10, 20, 0, 500_000);
+const big = (text: string) => newUserMessage(`${text}: ${"x".repeat(100 * 1024)}`);
+const assistant = (text: string, extra: Partial<AssistantMessage> = {}): LhMessage => ({
+	id: `a-${text}`, role: "assistant", content: [{ type: "text", text }], api: MODEL.api, provider: MODEL.provider, model: MODEL.id,
+	usage: zeroUsage(), stopReason: "stop", timestamp: 2, ...extra,
+}) as LhMessage;
+const SUMMARY = SUMMARY_HEADINGS.map((heading, i) => `${heading}\nSection ${i + 1} content.`).join("\n\n");
+const withUsage = (message: AssistantMessage, u: Usage): AssistantMessage => ({ ...message, usage: u });
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+interface FakeTimer { check: () => Promise<void>; at: number; cleared: boolean; fired: boolean }
+
+/** A clock whose timers run only when the test fires them. */
+function fakeClock(start: number) {
+	const timers: FakeTimer[] = [];
+	const clock: IdleClock & { t: number } = {
+		t: start,
+		now: () => clock.t,
+		setTimer: (check, delayMs) => {
+			const timer: FakeTimer = { check, at: clock.t + delayMs, cleared: false, fired: false };
+			timers.push(timer);
+			return timer;
+		},
+		clearTimer: (timer) => { (timer as FakeTimer).cleared = true; },
+	};
+	const live = () => timers.filter((timer) => !timer.cleared && !timer.fired);
+	/** Move the clock to the one live timer and run its check. */
+	const fire = async () => {
+		const [timer, ...others] = live();
+		assert.ok(timer, "a timer is set");
+		assert.equal(others.length, 0, "one timer per chat");
+		timer.fired = true;
+		clock.t = timer.at;
+		await timer.check();
+	};
+	return { clock, timers, live, fire };
+}
+
+/** A saved chat whose last request went through the real capture. The
+ * captured request is the projection before the last assistant message, and
+ * its reply is that message. */
+async function session(label: string, options: { retention?: CacheRetention; level?: ThinkingLevel | undefined; model?: Model<Api> } = {}) {
+	const chat = chatStore.createChat(label);
+	const messages = [big("u1"), assistant("a1"), big("u2"), assistant("final reply", { usage: CACHED() })];
+	chatStore.saveMessages(chat.id, messages);
+	const projection = toLlmMessages(messages);
+	const context = normalizeContext({ systemPrompt: "SYSTEM PROMPT", messages: projection.slice(0, -1) });
+	const stream = createAssistantMessageEventStream();
+	const level = "level" in options ? options.level : "high";
+	captureRequests(chat.id, () => stream, () => ({ retention: options.retention, level }))(options.model ?? MODEL, context, { sessionId: chat.id, maxTokens: 1_234 });
+	stream.end(projection.at(-1) as AssistantMessage);
+	await stream.result();
+	await tick();
+	const entry = lastRequestOf(chat.id)!;
+	assert.ok(entry, "the capture published");
+	return { chatId: chat.id, entry };
+}
+
+type Settings = ReturnType<CacheIdleHost["settings"]>;
+const settingsWith = (cacheWarming: Partial<Settings["cacheWarming"]> = {}, compaction: Partial<Settings["compaction"]> = {}): Settings => ({
+	cacheWarming: { enabled: true, windowMinutes: 30, ...cacheWarming },
+	compaction: { thresholdTokens: 150_000, includeReasoning: false, idleCompaction: false, idleThresholdTokens: 40_000, ...compaction },
+});
+
+interface Refresh { model: Model<Api>; context: LastRequest["context"]; options: SimpleStreamOptions }
+
+/** A host with a fake engine. The refresh reply comes from `reply`, or the
+ * refresh waits until its signal aborts when `reply` returns null. */
+function hostFor(chatId: string, clock: IdleClock & { t: number }, overrides: {
+	settings?: Settings;
+	engine?: Partial<PiEngine>;
+	host?: Partial<CacheIdleHost>;
+	reply?: () => AssistantMessage | null;
+	abortedReply?: () => AssistantMessage;
+	compaction?: Partial<CompactionDeps>;
+	prefixReply?: () => AssistantMessage;
+} = {}) {
+	const refreshes: Refresh[] = [];
+	const calls = { compactionDeps: 0, prefix: [] as PrefixSummaryRequest[], text: 0 };
+	const streamFn: StreamFunction = (model, context, options) => {
+		refreshes.push({ model, context, options: options as SimpleStreamOptions });
+		const stream = createAssistantMessageEventStream();
+		const reply = overrides.reply ? overrides.reply() : withUsage(fauxAssistantMessage(""), usage(3, 1, 500_000));
+		if (reply) stream.end(reply);
+		else options!.signal!.addEventListener("abort", () => stream.end(overrides.abortedReply?.() ?? withUsage(fauxAssistantMessage("", { stopReason: "aborted" }), zeroUsage())));
+		return stream;
+	};
+	const engine: PiEngine = { model: MODEL, level: "high", streamFn, ...overrides.engine };
+	const host: CacheIdleHost = {
+		chatStore,
+		conversationSpec: () => ({ provider: "anthropic", id: MODEL.id }),
+		backgroundAllowed: () => true,
+		engineFor: () => engine,
+		cacheRetention: () => undefined,
+		settings: () => overrides.settings ?? settingsWith(),
+		compactionDeps: () => {
+			calls.compactionDeps++;
+			return {
+				chatStore,
+				engine: { model: MODEL, level: "high" } as PiEngine,
+				textSummaryEngine: { model: MODEL } as PiEngine,
+				cacheRetention: () => undefined,
+				lastRequest: () => lastRequestOf(chatId, clock.t),
+				now: () => clock.t,
+				modelId: MODEL_ID,
+				kind: "teach",
+				thresholdTokens: 150_000,
+				systemPromptTokens: 100,
+				summarize: async () => {
+					calls.text++;
+					return { summary: "TEXT SUMMARY", usage: usage(1_000, 100) };
+				},
+				summarizePrefix: async (request) => {
+					calls.prefix.push(request);
+					return overrides.prefixReply?.() ?? withUsage(fauxAssistantMessage([fauxText(SUMMARY)]), usage(10, 200, 50_000));
+				},
+				...overrides.compaction,
+			};
+		},
+		clock,
+		...overrides.host,
+	};
+	return { host, refreshes, calls };
+}
+
+/** One idle chat scheduled on a fake clock at its capture's send time. */
+async function scheduled(label: string, overrides: Parameters<typeof hostFor>[2] = {}, captureOptions: Parameters<typeof session>[1] = {}) {
+	const s = await session(label, captureOptions);
+	const time = fakeClock(s.entry.dispatchedAt);
+	const h = hostFor(s.chatId, time.clock, overrides);
+	scheduleCacheIdle(s.chatId, h.host);
+	return { ...s, ...time, ...h };
+}
+
+const refreshEntries = (chatId: string) => (chatStore.getChat(chatId)?.turns ?? []).filter((turn) => turn.kind === "cache-refresh");
+const markerOf = (chatId: string) => activeCompactionOf(chatStore.getChat(chatId)!.messages);
+
+// One open window for every test that needs it; condition 3 closes it.
+let window: ReadableStreamDefaultReader<Uint8Array> | undefined;
+const openWindow = () => { window = eventsResponse().body!.getReader(); };
+const closeWindow = async () => { await window?.cancel(); window = undefined; };
+before(openWindow);
+after(closeWindow);
+
+// ── scheduling ──────────────────────────────────────────────────────────────
+
+describe("scheduling", () => {
+	it("sets one timer at Pi's refresh moment for five-minute and one-hour lifetimes", async () => {
+		const short = await scheduled("schedule short");
+		assert.equal(short.live().length, 1);
+		assert.equal(short.live()[0]!.at, short.entry.dispatchedAt + 270_000, "90% of five minutes");
+		assert.ok(cacheIdlePending(short.chatId));
+		const long = await scheduled("schedule long", {}, { retention: "long" });
+		assert.equal(long.entry.expiresAt - long.entry.dispatchedAt, 3_600_000);
+		assert.equal(long.live()[0]!.at, long.entry.dispatchedAt + 3_240_000, "90% of one hour");
+		cancelCacheIdle(short.chatId);
+		cancelCacheIdle(long.chatId);
+	});
+
+	it("sets no timer when the moment has passed or no entry exists, and clears earlier state", async () => {
+		const s = await session("schedule passed");
+		const time = fakeClock(s.entry.dispatchedAt + 280_000);
+		scheduleCacheIdle(s.chatId, hostFor(s.chatId, time.clock).host);
+		assert.equal(time.timers.length, 0);
+		assert.equal(cacheIdlePending(s.chatId), false);
+
+		const t = await scheduled("schedule then no entry");
+		assert.equal(t.live().length, 1);
+		clearLastRequest(t.chatId);
+		scheduleCacheIdle(t.chatId, t.host);
+		assert.equal(t.live().length, 0, "the earlier timer is cleared");
+		assert.equal(cacheIdlePending(t.chatId), false);
+		const none = chatStore.createChat("schedule nothing");
+		scheduleCacheIdle(none.id, t.host);
+		assert.equal(cacheIdlePending(none.id), false);
+	});
+});
+
+// ── stop conditions ─────────────────────────────────────────────────────────
+
+describe("stop conditions", () => {
+	/** Fire the chat's timer and check that nothing was sent or scheduled. */
+	async function assertStops(s: Awaited<ReturnType<typeof scheduled>>, label: string) {
+		await s.fire();
+		assert.equal(s.refreshes.length, 0, `${label}: no refresh`);
+		assert.equal(s.calls.compactionDeps, 0, `${label}: no compaction`);
+		assert.equal(s.live().length, 0, `${label}: no timer`);
+		assert.equal(cacheIdlePending(s.chatId), false, `${label}: state cleared`);
+	}
+	const bothOn = settingsWith({}, { idleCompaction: true });
+
+	it("1. no captured request", async () => {
+		const s = await scheduled("stop 1", { settings: bothOn });
+		clearLastRequest(s.chatId);
+		await assertStops(s, "cleared capture");
+	});
+
+	it("2. a running turn or a compaction in flight", async () => {
+		const turn = await scheduled("stop 2 turn", { settings: bothOn });
+		assert.ok(beginTurn(turn.chatId));
+		try {
+			await assertStops(turn, "turn");
+		} finally {
+			endTurn(turn.chatId);
+		}
+		const busy = await scheduled("stop 2 compaction", { settings: bothOn });
+		let finish: (value: { summary: string; usage: Usage }) => void = () => {};
+		const deps = hostFor(busy.chatId, busy.clock).host.compactionDeps(busy.chatId)!;
+		kickCompaction(() => ({ ...deps, thresholdTokens: 40_000, lastRequest: () => undefined, summarize: () => new Promise((resolve) => { finish = resolve; }) }), busy.chatId);
+		assert.ok(compactionInFlight(busy.chatId));
+		await assertStops(busy, "compaction");
+		finish({ summary: "TEXT SUMMARY", usage: usage(1, 1) });
+		await awaitCompaction(busy.chatId);
+	});
+
+	it("3. no connected window", async () => {
+		const s = await scheduled("stop 3", { settings: bothOn });
+		await closeWindow();
+		try {
+			await assertStops(s, "no window");
+		} finally {
+			openWindow();
+		}
+	});
+
+	it("4. the conversation no longer resolves, changed model, or may not run in the background", async () => {
+		const cases: Array<[string, Parameters<typeof hostFor>[2]]> = [
+			["no spec", { host: { conversationSpec: () => null } }],
+			["engine unavailable", { host: { engineFor: () => { throw new Error("catalog has no model"); } } }],
+			["another model", { engine: { model: { ...MODEL, id: "other-model" } } }],
+			["background off", { host: { backgroundAllowed: () => false } }],
+		];
+		for (const [label, overrides] of cases) {
+			const s = await scheduled(`stop 4 ${label}`, { settings: bothOn, ...overrides });
+			await assertStops(s, label);
+		}
+	});
+});
+
+// ── warming ─────────────────────────────────────────────────────────────────
+
+describe("warming", () => {
+	it("a successful refresh replays the capture with Pi's one-token options, records it and reschedules from its send time", async () => {
+		const s = await scheduled("warm success");
+		const events: string[] = [];
+		const off = subscribe((event) => { if (event.type === "record-changed" && event.chatId === s.chatId) events.push(event.type); });
+		const firedAt = s.live()[0]!.at;
+		await s.fire();
+		off();
+		assert.equal(s.refreshes.length, 1);
+		const [sent] = s.refreshes;
+		assert.equal(sent!.model, s.entry.model);
+		assert.equal(sent!.context, s.entry.context, "the captured context, unchanged");
+		const { signal, ...options } = sent!.options;
+		assert.ok(signal instanceof AbortSignal);
+		assert.deepEqual(options, { sessionId: s.chatId, maxTokens: 1, disableContinuation: true, maxRetries: 0 });
+
+		const [entry, ...others] = refreshEntries(s.chatId);
+		assert.equal(others.length, 0);
+		assert.equal(entry!.kind, "cache-refresh");
+		assert.equal(entry!.messageId, LAST_ASSISTANT_ID);
+		assert.equal(entry!.model, MODEL_ID);
+		assert.equal(entry!.at, new Date(firedAt).toISOString());
+		assert.deepEqual(entry!.steps, [{ inputTokens: 3, outputTokens: 1, cacheReadTokens: 500_000, cacheWriteTokens: 0, cacheWrite1hTokens: 0, reasoningTokens: 0 }]);
+		assert.deepEqual(events, ["record-changed"]);
+
+		const refreshed = lastRequestOf(s.chatId, firedAt)!;
+		assert.equal(refreshed.dispatchedAt, firedAt);
+		assert.equal(refreshed.expiresAt, firedAt + 300_000);
+		assert.equal(s.live()[0]!.at, firedAt + 270_000);
+		cancelCacheIdle(s.chatId);
+	});
+
+	it("warming ends with the window", async () => {
+		const s = await scheduled("warm window", { settings: settingsWith({ windowMinutes: 5 }) });
+		await s.fire();
+		assert.equal(s.refreshes.length, 1, "270 s after the turn: inside five minutes");
+		await s.fire();
+		assert.equal(s.refreshes.length, 1, "540 s after the turn: the window has ended");
+		assert.equal(s.live().length, 0);
+		assert.equal(cacheIdlePending(s.chatId), false);
+	});
+
+	it("each failing precondition leads to idle compaction when it is on, and to nothing when it is off", async () => {
+		const budgetModel = { ...MODEL, compat: undefined } as Model<Api>;
+		const cases: Array<[string, { settings?: Partial<Settings["cacheWarming"]>; overrides?: Parameters<typeof hostFor>[2]; capture?: Parameters<typeof session>[1] }]> = [
+			["warming off", { settings: { enabled: false } }],
+			["the window has passed", { settings: { windowMinutes: 4 } }],
+			["another retention now", { overrides: { host: { cacheRetention: () => "long" } } }],
+			["another thinking level now", { overrides: { engine: { level: "low" } } }],
+			["a replay Pi cannot keep cached", { overrides: { engine: { model: budgetModel } }, capture: { model: budgetModel } }],
+			["no prices", { overrides: { engine: { model: { ...MODEL, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } } }, capture: { model: { ...MODEL, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } } }],
+		];
+		for (const [label, { settings, overrides, capture }] of cases) {
+			for (const idleCompaction of [false, true]) {
+				const s = await scheduled(`warm precondition ${label} ${idleCompaction}`, { ...overrides, settings: settingsWith(settings, { idleCompaction }) }, capture);
+				await s.fire();
+				await awaitCompaction(s.chatId);
+				assert.equal(s.refreshes.length, 0, `${label}: no refresh`);
+				assert.equal(s.calls.compactionDeps, idleCompaction ? 1 : 0, `${label}: compaction ${idleCompaction ? "attempted" : "not attempted"}`);
+				assert.equal(s.live().length, 0, `${label}: nothing scheduled`);
+				assert.equal(cacheIdlePending(s.chatId), false);
+			}
+		}
+	});
+
+	const rejecting: StreamFunction = () => ({ result: () => Promise.reject(new Error("offline fixture")) }) as never;
+	for (const [label, overrides, recorded] of [
+		["no cache read", { reply: () => withUsage(fauxAssistantMessage(""), usage(10, 1, 0, 500_000)) }, 1],
+		["an error reply", { reply: () => withUsage(fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded" }), usage(10, 0, 500_000)) }, 1],
+		["a stream that rejects", { engine: { streamFn: rejecting } }, 0],
+	] as const) {
+		it(`a miss (${label}) warns, clears the capture, records reported usage and stops`, async (t) => {
+			const warn = t.mock.method(console, "warn", () => {});
+			const s = await scheduled(`warm miss ${label}`, { ...overrides, settings: settingsWith({}, { idleCompaction: true }) });
+			await s.fire();
+			assert.equal(s.refreshes.length, "reply" in overrides ? 1 : 0, "the fake engine records only the replies it builds");
+			assert.equal(warn.mock.callCount(), 1);
+			assert.match(String(warn.mock.calls[0]!.arguments[0]), new RegExp(s.chatId));
+			assert.equal(lastRequestOf(s.chatId, s.clock.t), undefined);
+			assert.equal(refreshEntries(s.chatId).length, recorded, "usage is recorded when the provider reported tokens");
+			assert.equal(s.calls.compactionDeps, 0, "no idle compaction follows a miss");
+			assert.equal(s.live().length, 0);
+			assert.equal(cacheIdlePending(s.chatId), false);
+		});
+	}
+
+	it("a refresh aborted by a new turn records reported usage only and stops quietly", async (t) => {
+		const warn = t.mock.method(console, "warn", () => {});
+		for (const [label, reported, recorded] of [["with usage", usage(4, 0, 200), 1], ["without usage", zeroUsage(), 0]] as const) {
+			const s = await scheduled(`warm aborted ${label}`, {
+				reply: () => null,
+				abortedReply: () => withUsage(fauxAssistantMessage("", { stopReason: "aborted" }), reported),
+			});
+			const firing = s.fire();
+			await tick();
+			assert.equal(s.refreshes.length, 1, "the refresh is in flight");
+			const signal = s.refreshes[0]!.options.signal!;
+			assert.equal(signal.aborted, false);
+			cancelCacheIdle(s.chatId); // what chat-handler does when a turn's input is accepted
+			assert.equal(signal.aborted, true);
+			await firing;
+			assert.equal(refreshEntries(s.chatId).length, recorded, label);
+			assert.ok(lastRequestOf(s.chatId, s.clock.t), `${label}: the capture is kept`);
+			assert.equal(s.live().length, 0);
+			assert.equal(cacheIdlePending(s.chatId), false);
+		}
+		assert.equal(warn.mock.callCount(), 0);
+	});
+});
+
+// ── idle compaction ─────────────────────────────────────────────────────────
+
+describe("idle compaction", () => {
+	const idleOnly = (idleThresholdTokens = 40_000) => settingsWith({ enabled: false }, { idleCompaction: true, idleThresholdTokens });
+
+	it("runs only above the idle threshold, on the cached prefix, and schedules nothing after it", async () => {
+		const below = await scheduled("idle below", { settings: idleOnly(10_000_000) });
+		await below.fire();
+		await awaitCompaction(below.chatId);
+		assert.equal(below.calls.prefix.length + below.calls.text, 0);
+		assert.equal(markerOf(below.chatId), null);
+
+		let release: () => void = () => {};
+		const sent: PrefixSummaryRequest[] = [];
+		const s = await scheduled("idle above", { settings: idleOnly(), compaction: { summarizePrefix: async (request) => {
+			sent.push(request);
+			await new Promise<void>((resolve) => { release = resolve; });
+			return withUsage(fauxAssistantMessage([fauxText(SUMMARY)]), usage(10, 200, 50_000));
+		} } });
+		const [timer] = s.live();
+		await s.fire();
+		assert.ok(compactionInFlight(s.chatId), "the same in-flight registry the turn-start gate awaits");
+		release();
+		await awaitCompaction(s.chatId);
+		assert.equal(sent.length, 1);
+		assert.equal(s.calls.text, 0);
+		assert.ok(markerOf(s.chatId)!.content.endsWith(SUMMARY));
+		assert.equal(sent[0]!.context.messages.length, s.entry.context.messages.length + 2, "the capture, its reply and the instruction");
+		assert.equal(s.timers.length, 1, "no timer after the first");
+		assert.equal(timer!.fired, true);
+		assert.equal(cacheIdlePending(s.chatId), false);
+	});
+
+	it("uses the smaller of the idle threshold and the effective threshold", async () => {
+		const s = await scheduled("idle threshold min", { settings: idleOnly(), compaction: { thresholdTokens: 10_000_000 } });
+		await s.fire();
+		await awaitCompaction(s.chatId);
+		assert.equal(s.calls.prefix.length, 1, "the large effective threshold does not block it");
+	});
+
+	it("requirePrefix: nothing is summarised when the prefix request cannot be built", async () => {
+		const events: boolean[] = [];
+		const s = await scheduled("idle no prefix", { settings: idleOnly(), compaction: { engine: { model: MODEL, level: "low" } as PiEngine } });
+		const off = subscribe((event) => { if (event.type === "compaction-changed" && event.chatId === s.chatId) events.push(event.running); });
+		await s.fire();
+		await awaitCompaction(s.chatId);
+		off();
+		assert.equal(s.calls.compactionDeps, 1);
+		assert.equal(s.calls.prefix.length, 0);
+		assert.equal(s.calls.text, 0, "no text summary either");
+		assert.equal(markerOf(s.chatId), null);
+		assert.deepEqual(events, [], "no running status is announced");
+		assert.ok(lastRequestOf(s.chatId, s.clock.t), "the capture is untouched");
+	});
+
+	it("requirePrefix: after the prefix request is sent, an unusable reply still falls back to the text summary", async () => {
+		const s = await scheduled("idle prefix fallback", { settings: idleOnly(), prefixReply: () => withUsage(fauxAssistantMessage("Let's keep going!"), usage(10, 20, 50_000)) });
+		await s.fire();
+		await awaitCompaction(s.chatId);
+		assert.equal(s.calls.prefix.length, 1);
+		assert.equal(s.calls.text, 1);
+		assert.ok(markerOf(s.chatId)!.content.endsWith("TEXT SUMMARY"));
+	});
+
+	it("with both on, the session is warmed until the window ends, then compacted once", async () => {
+		const s = await scheduled("warm then compact", { settings: settingsWith({ windowMinutes: 5 }, { idleCompaction: true }) });
+		await s.fire();
+		assert.equal(s.refreshes.length, 1);
+		assert.equal(s.calls.compactionDeps, 0);
+		await s.fire();
+		await awaitCompaction(s.chatId);
+		assert.equal(s.refreshes.length, 1);
+		assert.equal(s.calls.prefix.length, 1, "the refreshed entry is still warm for the prefix request");
+		assert.ok(markerOf(s.chatId));
+		assert.equal(s.live().length, 0);
+		assert.equal(cacheIdlePending(s.chatId), false);
+	});
+});
+
+// ── cancelling ──────────────────────────────────────────────────────────────
+
+describe("cancelling", () => {
+	it("deleting the session clears its timer", async () => {
+		const s = await scheduled("cancel delete");
+		assert.equal(s.live().length, 1);
+		const outcome = await deleteChatSession(s.chatId, "preserve-graph");
+		assert.equal(outcome.ok, true);
+		assert.equal(s.live().length, 0);
+		assert.equal(cacheIdlePending(s.chatId), false);
+	});
+
+	it("deleting the session aborts a refresh in flight", async () => {
+		const s = await scheduled("cancel delete refresh", { reply: () => null, abortedReply: () => withUsage(fauxAssistantMessage("", { stopReason: "aborted" }), usage(4, 0, 200)) });
+		const firing = s.fire();
+		await tick();
+		const outcome = await deleteChatSession(s.chatId, "preserve-graph");
+		assert.equal(outcome.ok, true);
+		assert.equal(s.refreshes[0]!.options.signal!.aborted, true);
+		await firing;
+		assert.equal(cacheIdlePending(s.chatId), false);
+	});
+
+	it("server shutdown clears every timer and aborts every refresh", () => {
+		const url = (file: string) => JSON.stringify(new URL(`../src/server/${file}`, import.meta.url).href);
+		const fixture = fs.mkdtempSync(path.join(directory, "shutdown-"));
+		try {
+			const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+				import assert from 'node:assert/strict';
+				const { captureRequests } = await import(${url("last-request.ts")});
+				const { cacheIdlePending, scheduleCacheIdle } = await import(${url("cache-idle.ts")});
+				const { eventsResponse } = await import(${url("events-stream.ts")});
+				const window = eventsResponse().body.getReader();
+				const model = { provider: 'anthropic', api: 'anthropic-messages', id: 'm', promptCache: { short: 300 }, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } };
+				const reply = { role: 'assistant', content: [], stopReason: 'stop', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 500000, totalTokens: 500002, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+				const signals = [];
+				const timers = [];
+				let t = Date.now();
+				const clock = { now: () => t, setTimer: (check, at) => { const timer = { check, cleared: false }; timers.push(timer); return timer; }, clearTimer: (timer) => { timer.cleared = true; } };
+				const engine = { model, streamFn: (m, c, options) => { signals.push(options.signal); return { result: () => new Promise((resolve) => options.signal.addEventListener('abort', () => resolve({ ...reply, stopReason: 'aborted', usage: { ...reply.usage, input: 0, output: 0, cacheWrite: 0 } }))) }; } };
+				const host = {
+					chatStore: { getChat: () => undefined, appendTurnUsage: () => {} },
+					conversationSpec: () => ({ provider: 'anthropic', id: 'm' }),
+					backgroundAllowed: () => true,
+					engineFor: () => engine,
+					cacheRetention: () => undefined,
+					settings: () => ({ cacheWarming: { enabled: true, windowMinutes: 30 }, compaction: { thresholdTokens: 150000, includeReasoning: false, idleCompaction: false, idleThresholdTokens: 80000 } }),
+					compactionDeps: () => null,
+					clock,
+				};
+				for (const chatId of ['waiting', 'refreshing']) {
+					captureRequests(chatId, () => ({ result: () => Promise.resolve(reply) }), () => ({ retention: undefined, level: undefined }))(model, { messages: [] });
+					await new Promise((resolve) => setImmediate(resolve));
+					scheduleCacheIdle(chatId, host);
+				}
+				t += 270000;
+				const firing = timers[1].check();
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.equal(signals.length, 1, 'one refresh in flight');
+				process.emit('SIGTERM');
+				assert.equal(timers[0].cleared, true);
+				assert.equal(signals[0].aborted, true);
+				await firing;
+				assert.equal(cacheIdlePending('waiting'), false);
+				assert.equal(cacheIdlePending('refreshing'), false);
+				assert.equal((await window.read()).done, true);
+			`], { encoding: "utf8", timeout: 20_000, env: { ...originalEnv, NODE_ENV: "test", LH_DATA_DIR: fixture, LH_AUTH_FILE: path.join(fixture, "auth.json") } });
+			assert.equal(child.status, 0, child.stderr || String(child.error));
+		} finally {
+			fs.rmSync(fixture, { recursive: true, force: true });
+		}
+	});
+});
+
+// ── the chat handler ────────────────────────────────────────────────────────
+
+describe("chat-handler wiring", () => {
+	it("a settled turn schedules the idle check and the next turn cancels it before any request", async () => {
+		// The capture keeps only the direct Anthropic route, so the fixture
+		// stands in for the built-in Anthropic provider until the test ends.
+		const builtin = piModels().getProvider("anthropic")!;
+		const chat = chatStore.createChat("handler idle cache");
+		const pendingAtRequest: boolean[] = [];
+		const stream: StreamFunction = (m, c, options) => {
+			pendingAtRequest.push(cacheIdlePending(chat.id));
+			return faux.streamSimple(m, c, options);
+		};
+		piModels().setProvider(createProvider({ id: "anthropic", models: [MODEL], auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } }, api: { stream, streamSimple: stream } }));
+		try {
+			writeSettings({ version: 1, graph: { enabled: false }, models: { strong: { model: { provider: "anthropic", id: MODEL.id } } } });
+			const turn = async (text: string) => {
+				faux.setResponses([fauxAssistantMessage([fauxText(`reply to ${text}`)])]);
+				const response = await handleChatInput(chat.id, { type: "text", text }, (options) => createTeacherAgent(undefined, options));
+				assert.equal(response.status, 200, await response.clone().text());
+				const handle = runningTurn(chat.id);
+				if (handle) await new Response(handle.subscribe()).text();
+			};
+			await turn("first");
+			assert.ok(lastRequestOf(chat.id), "the turn's request was captured");
+			assert.ok(cacheIdlePending(chat.id), "settle scheduled the idle check");
+			await turn("second");
+			assert.deepEqual(pendingAtRequest, [false, false], "the second turn cancelled it before its request");
+			assert.ok(cacheIdlePending(chat.id), "and its settle scheduled a new one");
+		} finally {
+			cancelCacheIdle(chat.id);
+			piModels().setProvider(builtin);
+		}
+	});
+});

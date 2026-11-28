@@ -169,6 +169,10 @@ export interface CompactionDeps {
 	/** Injectable prefix summarizer (tests); default = one request through
 	 *  `engine.streamFn`. */
 	summarizePrefix?: PrefixSummarizer;
+	/** Summarise only when the prefix summary request can be built (idle
+	 *  compaction). Once that request is sent, the text fallback still
+	 *  applies to an unusable reply. */
+	requirePrefix?: boolean;
 }
 
 // ─── the prefix summary request ─────────────────────────────────────────────
@@ -432,13 +436,17 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		kind: deps.kind,
 	});
 
-	emit("compaction-changed", { chatId, running: true });
+	let announced = false;
 	try {
 		// One usage entry per billed call, in call order.
 		const billed: Usage[] = [];
 		let summary: string | null = null;
 		const now = (deps.now ?? Date.now)();
 		const request = prefixSummaryRequest(deps, messages, tokensBefore, buildPrefixCompactionInstruction({ planTreeText, kind: deps.kind }), now);
+		// Nothing is summarised, so no running status is announced.
+		if (!request && deps.requirePrefix) return;
+		emit("compaction-changed", { chatId, running: true });
+		announced = true;
 		if (request) {
 			// One attempt per capture: whatever the outcome, a later compaction
 			// cannot send the same request again.
@@ -510,7 +518,7 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		// extraction trigger).
 		console.error(`[chat ${chatId}] compaction failed:`, err);
 	} finally {
-		emit("compaction-changed", { chatId, running: false });
+		if (announced) emit("compaction-changed", { chatId, running: false });
 	}
 }
 
