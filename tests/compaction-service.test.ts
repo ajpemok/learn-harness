@@ -63,6 +63,7 @@ const depsOf = (chatId: string, thresholdTokens: number): CompactionDeps => ({
 	// The engine is never touched when summarize is injected (only its
 	// identity rides the marker's provenance) — a minimal stand-in.
 	engine: { model: { provider: "faux", id: "test", contextWindow: 1_000_000 } } as never,
+	textSummaryEngine: { model: { provider: "faux", id: "test", contextWindow: 1_000_000 } } as never,
 	modelId: "faux:test",
 	kind: "teach",
 	thresholdTokens,
@@ -591,7 +592,8 @@ describe("the compaction service", () => {
 		chatStore.saveMessages(chatId, [...chatStore.getChat(chatId)!.messages, big("growth 1"), big("growth 2")]);
 		const faux = createFauxCore({});
 		const { summarize: _injected, ...base } = depsOf(chatId, 40_000);
-		const deps: CompactionDeps = { ...base, engine: { model: faux.getModel(), streamFn: faux.streamSimple } };
+		const fauxEngine = { model: faux.getModel(), streamFn: faux.streamSimple };
+		const deps: CompactionDeps = { ...base, engine: fauxEngine, textSummaryEngine: fauxEngine };
 		const before = chatStore.getChat(chatId)!;
 		assert.ok(activeCompactionOf(before.messages), "the failed replacement must preserve an existing checkpoint too");
 		const events: string[] = [];

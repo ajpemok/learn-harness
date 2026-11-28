@@ -22,16 +22,30 @@
  *     starts small.
  *
  * The summary is written by the session's OWN conversation model (owner
- * ruling) via the zero-tool one-shot sub-agent seam; its usage lands in
- * the chat's append-only turns log (the money channel) keyed by the
- * marker's id.
+ * ruling). While the conversation's prompt cache is still warm, the summary
+ * request is the conversation's last request plus the messages since and one
+ * instruction, so the provider reads the cached prefix. Otherwise, or when
+ * that reply is unusable, the zero-tool one-shot sub-agent summarises the
+ * span as text without requesting caching. Usage lands in the chat's
+ * append-only turns log (the money channel) keyed by the marker's id.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Usage } from "@earendil-works/pi-ai";
+import {
+	evaluateCacheWarming,
+	getPromptCacheTtlMs,
+	normalizeContext,
+	type Api,
+	type AssistantMessage,
+	type CacheRetention,
+	type Message,
+	type Model,
+	type Usage,
+} from "@earendil-works/pi-ai";
 import {
 	activeCompactionOf,
 	buildCompactionPrompt,
+	buildPrefixCompactionInstruction,
 	compactionCutIndex,
 	COMPACTION_RESERVE_TOKENS,
 	estimateContextTokens,
@@ -49,6 +63,8 @@ import { emit } from "../core/events.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
+import { usageWasAdmitted } from "../agent/subscription-request-cycle.ts";
+import { clearLastRequest, type LastRequest } from "./last-request.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 
 /** The summarizer's system prompt — server-owned operational framing,
@@ -56,13 +72,30 @@ import { isTurnRunning } from "./turn-liveness.ts";
 const SUMMARIZER_SYSTEM_PROMPT =
 	"You summarise transcript spans from tutoring sessions. You receive the transcript span to summarise and write exactly the summary the instructions demand — nothing else, no preamble, no commentary about the task.";
 
-/** The one-shot summary call: zero tools, one turn, text out. The engine
- *  is the chat's own conversation engine (owner ruling: the session's
- *  model writes its own summary). Injectable for tests. */
+/** The one-shot text summary call: zero tools, one turn, text out. The
+ *  engine is the conversation's model with caching turned off
+ *  (`textSummaryEngine`). Injectable for tests. */
 export type Summarizer = (prompt: string, engine: PiEngine) => Promise<{ summary: string; usage: Usage }>;
 
-/** The production summarizer over the sub-agent seam. */
-async function subagentSummarizer(prompt: string, engine: PiEngine): Promise<{ summary: string; usage: Usage }> {
+/** A summary request built on the conversation's last request. */
+export interface PrefixSummaryRequest {
+	model: Model<Api>;
+	context: LastRequest["context"];
+	options: LastRequest["options"];
+}
+
+/** Send a prefix summary request and return the final assistant message.
+ *  The engine is the conversation-preference engine. Injectable for tests. */
+export type PrefixSummarizer = (request: PrefixSummaryRequest, engine: PiEngine) => Promise<AssistantMessage>;
+
+/** The production prefix summarizer: one provider request through the
+ *  engine's stream function. No agent loop runs, so no tool executes. */
+async function streamPrefixSummary(request: PrefixSummaryRequest, engine: PiEngine): Promise<AssistantMessage> {
+	return engine.streamFn(request.model, request.context, request.options).result();
+}
+
+/** The production text summarizer over the sub-agent seam. */
+export async function subagentSummarizer(prompt: string, engine: PiEngine): Promise<{ summary: string; usage: Usage }> {
 	let usage: Usage = {
 		input: 0,
 		output: 0,
@@ -101,8 +134,19 @@ export interface CompactionDeps {
 	/** Eligibility only for NEW runs; structural waits still apply. */
 	canStart?: () => boolean;
 	chatStore: ChatStore;
-	/** The chat's conversation engine — also the summarizer's. */
+	/** The chat's conversation engine, with the conversation's cache
+	 *  retention. It sends the prefix summary request. */
 	engine: PiEngine;
+	/** The same model with cache retention "none". It sends the text
+	 *  summary request. */
+	textSummaryEngine: PiEngine;
+	/** The cache retention reader `engine` applies; it sets the cache
+	 *  lifetime the prefix path checks. Absent = Pi's default retention. */
+	cacheRetention?: () => CacheRetention | undefined;
+	/** The chat's last captured conversation request (last-request.ts). */
+	lastRequest?: () => LastRequest | undefined;
+	/** Clock for the cache lifetime check (tests); default Date.now. */
+	now?: () => number;
 	/** provider:id of the engine (usage + marker provenance). */
 	modelId: string;
 	/** The session kind (summarizer wording: tutor vs practice). */
@@ -120,8 +164,106 @@ export interface CompactionDeps {
 	/** Trigger against a prospective request without recording/summarizing
 	 * its new cargo. The cut and summary still use only saved history. */
 	projectMessages?: (record: ChatRecord) => readonly LhMessage[];
-	/** Injectable summarizer (tests); default = the sub-agent one-shot. */
+	/** Injectable text summarizer (tests); default = the sub-agent one-shot. */
 	summarize?: Summarizer;
+	/** Injectable prefix summarizer (tests); default = one request through
+	 *  `engine.streamFn`. */
+	summarizePrefix?: PrefixSummarizer;
+}
+
+// ─── the prefix summary request ─────────────────────────────────────────────
+
+/** The prefix path needs this much of the cache lifetime left. */
+const PREFIX_CACHE_MARGIN_MS = 10_000;
+
+/** Options the agent loop passes to its stream function that belong to the
+ *  running turn rather than to the provider request. The replay drops them;
+ *  every other option, including reasoning, session id and identity, is
+ *  sent unchanged. */
+const TURN_ONLY_OPTION_KEYS = [
+	"signal",
+	"model",
+	"convertToLlm",
+	"transformContext",
+	"getApiKey",
+	"getSteeringMessages",
+	"getFollowUpMessages",
+	"toolExecution",
+	"beforeToolCall",
+	"afterToolCall",
+	"finishTurn",
+	"prepareRequest",
+	"prepareNextTurn",
+] as const;
+
+function replayOptions(options: LastRequest["options"]): LastRequest["options"] {
+	if (!options) return undefined;
+	const kept: Record<string, unknown> = { ...options };
+	for (const key of TURN_ONLY_OPTION_KEYS) delete kept[key];
+	return kept as LastRequest["options"];
+}
+
+/** Build the prefix summary request, or return null when the text path
+ *  must run instead. The prefix path needs a captured request from the
+ *  same model whose cache entry has at least ten seconds of its lifetime
+ *  left, known prices, and a captured message list that matches the saved
+ *  record (see the structural guard below). */
+function prefixSummaryRequest(
+	deps: CompactionDeps,
+	messages: readonly LhMessage[],
+	tokensBefore: number,
+	instruction: string,
+): PrefixSummaryRequest | null {
+	const captured = deps.lastRequest?.();
+	if (!captured || captured.modelId !== deps.modelId) return null;
+	// The engine adds its cache retention to the options it receives, so the
+	// captured options lack it. Add it back to read the entry's lifetime.
+	const retention = deps.cacheRetention?.();
+	const sentOptions = retention === undefined ? captured.options : { ...captured.options, cacheRetention: retention };
+	const ttl = getPromptCacheTtlMs(captured.model, sentOptions);
+	const now = (deps.now ?? Date.now)();
+	if (ttl === undefined || now - captured.dispatchedAt >= ttl - PREFIX_CACHE_MARGIN_MS) return null;
+	if (!evaluateCacheWarming(captured.model, tokensBefore, "idle").economicsAvailable) return null;
+
+	// STRUCTURAL GUARD. The record never stores the agent's leading system
+	// message, and the captured request is the one whose reply is the
+	// record's last assistant message. So, after its leading system message,
+	// the captured list must have one message per projected message before
+	// that assistant message, with the same roles. Anything else (a retry
+	// that hid failed messages, a refused side entry, a later edit) means the
+	// record and the cached prefix have diverged.
+	const projection = toLlmMessages(messages as readonly AgentMessage[]);
+	let lastAssistant = -1;
+	for (let i = projection.length - 1; i >= 0; i--) {
+		if (projection[i]!.role === "assistant") {
+			lastAssistant = i;
+			break;
+		}
+	}
+	if (lastAssistant === -1) return null;
+	const sent = captured.context.messages;
+	const conversation = sent[0]?.role === "system" ? sent.slice(1) : sent;
+	if (conversation.length !== lastAssistant) return null;
+	if (conversation.some((message, i) => message.role !== projection[i]!.role)) return null;
+
+	const instructionMessage: Message = { role: "user", content: [{ type: "text", text: instruction }], timestamp: now };
+	return {
+		model: captured.model,
+		context: normalizeContext({ messages: [...sent, ...projection.slice(lastAssistant), instructionMessage] }),
+		options: replayOptions(captured.options),
+	};
+}
+
+/** The summary in a prefix reply, or null when the reply is unusable: a
+ *  tool call, empty text, or an error, abort or output-limit stop. */
+function prefixSummaryText(reply: AssistantMessage): string | null {
+	if (reply.stopReason === "error" || reply.stopReason === "aborted" || reply.stopReason === "length") return null;
+	if (reply.content.some((block) => block.type === "toolCall")) return null;
+	const text = reply.content
+		.filter((block): block is { type: "text"; text: string } => block.type === "text")
+		.map((block) => block.text)
+		.join("");
+	return text.trim() ? text : null;
 }
 
 // ─── the registry (module-global on globalThis, jobs.ts's pattern) ─────────
@@ -233,16 +375,39 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	const spanText = serializeForSummary(summaryMessages);
 	const fullSpan = priorSummary ? `[SYSTEM NOTE — prior compaction summary, still authoritative where not superseded]\n${priorSummary}\n\n${spanText}` : spanText;
 
+	const planTreeText = planTreeToText(record.tree, messages);
 	const prompt = buildCompactionPrompt({
 		spanText: fullSpan,
-		planTreeText: planTreeToText(record.tree, messages),
+		planTreeText,
 		kind: deps.kind,
 	});
 
 	emit("compaction-changed", { chatId, running: true });
 	try {
-		const summarize = deps.summarize ?? subagentSummarizer;
-		const { summary, usage } = await summarize(prompt, deps.engine);
+		// One usage entry per billed call, in call order.
+		const billed: Usage[] = [];
+		let summary: string | null = null;
+		const request = prefixSummaryRequest(deps, messages, tokensBefore, buildPrefixCompactionInstruction({ planTreeText, kind: deps.kind }));
+		if (request) {
+			let reply: AssistantMessage | null = null;
+			try {
+				reply = await (deps.summarizePrefix ?? streamPrefixSummary)(request, deps.engine);
+			} catch (err) {
+				console.warn(`[chat ${chatId}] prefix compaction summary failed; summarising as text:`, err);
+			}
+			if (reply) {
+				// The same billing rule as sub-agent runs: an aborted call or
+				// usage the subscription gate refused is not a billed step.
+				if (reply.stopReason !== "aborted" && usageWasAdmitted(reply.usage)) billed.push(reply.usage);
+				summary = prefixSummaryText(reply);
+			}
+		}
+		if (summary === null) {
+			const summarize = deps.summarize ?? subagentSummarizer;
+			const text = await summarize(prompt, deps.textSummaryEngine);
+			billed.push(text.usage);
+			summary = text.summary;
+		}
 		const trimmed = summary.trim();
 		if (!trimmed) return; // an empty summary is a refusal artifact — leave the record honest
 
@@ -261,6 +426,9 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		if (!current) throw new Error(`Chat not found: ${chatId}`);
 		const end = messages.length;
 		deps.chatStore.saveMessages(chatId, [...current.messages.slice(0, end), marker, ...current.messages.slice(end)]);
+		// The next conversation request starts from the summary, so the
+		// captured request no longer describes it.
+		clearLastRequest(chatId);
 		// The money channel: the summary is a real model call on the
 		// session's own engine — its usage keys to the marker (provenance:
 		// the transcript shows the compaction divider at the marker).
@@ -269,16 +437,14 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 			messageId: marker.id,
 			at: details.at,
 			model: deps.modelId,
-			steps: [
-				{
-					inputTokens: usage.input,
-					outputTokens: usage.output,
-					cacheReadTokens: usage.cacheRead,
-					cacheWriteTokens: usage.cacheWrite,
-					cacheWrite1hTokens: usage.cacheWrite1h ?? 0,
-					reasoningTokens: usage.reasoning ?? 0,
-				},
-			],
+			steps: billed.map((usage) => ({
+				inputTokens: usage.input,
+				outputTokens: usage.output,
+				cacheReadTokens: usage.cacheRead,
+				cacheWriteTokens: usage.cacheWrite,
+				cacheWrite1hTokens: usage.cacheWrite1h ?? 0,
+				reasoningTokens: usage.reasoning ?? 0,
+			})),
 		});
 		// Notify-then-fetch: the record gained the marker (the client's
 		// dividers appear) and the status event ends the send gate.

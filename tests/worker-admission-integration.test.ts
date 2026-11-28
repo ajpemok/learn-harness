@@ -309,7 +309,7 @@ test("same injected engine stays ungated for direct teacher/prober/practice, raw
 		chatStore.saveMessages(chat.id, [newUserMessage("x".repeat(100_000)), newUserMessage("y".repeat(100_000)), newUserMessage("z".repeat(100_000)), newUserMessage("recent")]);
 		// The production settle-kick exercises the real summarizer even in tests
 		// (ensureCompacted intentionally skips non-injected summaries in test mode).
-		kickCompaction(() => ({ chatStore, engine, modelId: "faux:synthetic", kind: "teach", thresholdTokens: 1_000, systemPromptTokens: 0 }), chat.id);
+		kickCompaction(() => ({ chatStore, engine, textSummaryEngine: engine, modelId: "faux:synthetic", kind: "teach", thresholdTokens: 1_000, systemPromptTokens: 0 }), chat.id);
 		await awaitCompaction(chat.id);
 		const record = chatStore.getChat(chat.id)!;
 		assert.ok(activeCompactionOf(record.messages), "production summarizer bypasses a fully occupied worker pool");

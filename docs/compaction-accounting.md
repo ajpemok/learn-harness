@@ -33,7 +33,7 @@ Under **Settings → Agent → Models → Show advanced settings**, each Strong/
 
 These are **provider-dependent preferences**, not fixed-duration or cache-hit promises. Some adapters ignore them, subscription transports may omit them, and custom endpoints may reject unsupported parameters. LearnHarness does not retry with a different preference.
 
-Sessions inherit Strong's retention preference while keeping their own model choices. Background roles inherit their assigned slot's preference, even with a model override; summarization uses the conversation preference. Changes apply at the next model request, including an existing loop, without altering an in-flight call or issuing warm-up calls. Explicit choices override Pi's retention environment preference; Pi default removes the explicit choice.
+Sessions inherit Strong's retention preference while keeping their own model choices. Background roles inherit their assigned slot's preference, even with a model override. A compaction summary sent on the conversation's cached prefix uses the conversation preference. A compaction summary sent as text uses `none`; see [Compaction Summary Requests](#compaction-summary-requests). Changes apply at the next model request, including an existing loop, without altering an in-flight call or issuing warm-up calls. Explicit choices override Pi's retention environment preference; Pi default removes the explicit choice.
 
 For supported Anthropic routes, Short/Long map to five minutes/one hour, with cache writes costing 1.25×/2× ordinary input; reads use discounted cache-read pricing. Longer retention can help across pauses but cost more for a single call or short job. Other providers differ. Consult [Anthropic caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) and [OpenAI caching](https://developers.openai.com/api/docs/guides/prompt-caching) for current mappings/prices.
 
@@ -59,6 +59,40 @@ Compaction summarizes older context for future requests; original messages remai
 [`src/core/compaction.ts`](../src/core/compaction.ts) ports cutoff selection and default sizing heuristics from **@earendil-works/pi-coding-agent 1.4.0**, without a coding-agent dependency. It walks backward to an approximate **20,000-token retained tail**, selecting a valid user/assistant boundary and preserving preceding calls when trailing results require them. Text/thinking/tool names/arguments use characters ÷ 4; images get a fixed 1,200-token allowance. Whole messages can overshoot; this is not an exact size guarantee, and encrypted signatures are not measured or stripped.
 
 LearnHarness retains its own educational summary prompt, plan continuity, scheduling, authorization, and persistence. A cut dropping no history does not summarize. Requests include the latest summary once, then the retained transcript; later summaries receive the prior summary once plus newly superseded material. Unresolved cutoffs retain the existing full-history fallback. Output-limit (`length`) summaries fail rather than checkpointing incomplete output.
+
+### Compaction Summary Requests
+
+The session's conversation model writes the summary in one of two ways.
+The cut, the kept tail, the marker and its position are the same for both.
+
+[`server/last-request.ts`](../src/server/last-request.ts) records the latest request the teaching agent sent for each chat, with its send time.
+Sub-agents, side chats and image preparation are not recorded.
+When that request's prompt cache entry is still warm, the summary request is that request again, followed by the messages saved since it and one final user message holding the summary instruction.
+The provider can then read the conversation's cached prefix instead of billing the old span as fresh input.
+
+The cached-prefix request runs only when all of these hold:
+
+- A recorded request exists and came from the session's current model.
+- Pi's `getPromptCacheTtlMs` gives a cache lifetime for that model and the conversation's retention preference, and more than 10 seconds of it remain.
+- Pi's `evaluateCacheWarming` has prices for the model.
+- After its leading system message, the recorded request has one message per message of the saved record's model-facing projection before its last assistant message, with the same roles in the same order.
+
+The request keeps the recorded system prompt, tools and messages unchanged.
+It keeps the recorded wire options, including reasoning, session ID and client identity.
+It drops the turn's abort signal and the agent loop's hooks.
+It goes through the conversation engine, so it carries the shared writing guidance and the conversation's retention preference.
+LearnHarness never executes a tool from the reply.
+
+A reply is unusable when it contains a tool call, has no text, or stops with `error`, `aborted` or `length`.
+A failed request is treated the same way.
+After an unusable reply, or when any condition above fails, the text request runs.
+It serialises the span as labelled text with the summary prompt above and sends it as a one-shot request with `cacheRetention: "none"`, because nothing reads that prompt again.
+
+The marker's usage entry has one step per billed request, in the order sent.
+The cached-prefix request counts when its usage was admitted and it was not aborted.
+The text request counts when it ran.
+When no marker is saved, no usage is recorded.
+After the marker is saved, the recorded request is cleared, because the next conversation request starts from the summary.
 
 ### Optional reasoning-aware estimates (OpenAI Responses only)
 
@@ -104,7 +138,7 @@ synthetic summary and saved usage; it does not measure real provider input.
 
 ### Implementation references
 
-Implementation: [`server/compaction.ts`](../src/server/compaction.ts), [`context-usage.ts`](../src/core/context-usage.ts), [`server/pricing.ts`](../src/server/pricing.ts). Regressions: `compaction-native-parity`, `context-usage`, `pricing-native-parity`, `subscription-usage`, and `session-cache-hit-rate` under `tests/`, plus CLI/custom-provider suites.
+Implementation: [`server/compaction.ts`](../src/server/compaction.ts), [`server/last-request.ts`](../src/server/last-request.ts), [`context-usage.ts`](../src/core/context-usage.ts), [`server/pricing.ts`](../src/server/pricing.ts). Regressions: `compaction-native-parity`, `compaction-prefix`, `context-usage`, `pricing-native-parity`, `subscription-usage`, and `session-cache-hit-rate` under `tests/`, plus CLI/custom-provider suites.
 
 ## Upstream attribution
 
