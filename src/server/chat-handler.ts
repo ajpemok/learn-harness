@@ -653,8 +653,14 @@ export async function handleChatInput(
 	// (Built once above the compaction gate.) The agent's stream function also
 	// records each request it sends, so compaction can reuse the cached prefix.
 	// The capture sits outside the engine's own stream function, so a replay
-	// through an engine repeats the writing context and retention steps.
-	const engine: PiEngine = { ...conversationEngine, streamFn: captureRequests(chatId, conversationEngine.streamFn) };
+	// through an engine repeats the writing context, retention and reasoning
+	// steps. The capture reads the retention and thinking level the engine
+	// applies from the same sources the engine does.
+	const strongRetention = retentionForSlot("strong");
+	const engine: PiEngine = {
+		...conversationEngine,
+		streamFn: captureRequests(chatId, conversationEngine.streamFn, () => ({ retention: strongRetention(), level: conversationEngine.level })),
+	};
 	// Provider-qualified stamp (model slots wave): matches the price table's
 	// provider:id keys.
 	const modelId = `${engine.model.provider}:${engine.model.id}`;

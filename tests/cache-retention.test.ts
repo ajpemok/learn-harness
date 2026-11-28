@@ -118,7 +118,7 @@ test("explicit native preferences win over environment; resetting to default res
 test("real conversation wiring inherits live Strong retention without changing the chat's own model", async () => {
 	const id = "cache-chat-fixture";
 	const faux = createFauxCore({});
-	const entry = { ...faux.getModel(), provider: id, id: "chat-model" };
+	const entry = { ...faux.getModel(), provider: id, id: "chat-model", promptCache: { short: 300, long: 3_600 } };
 	const seen: Array<{ model: string; options: SimpleStreamOptions }> = [];
 	const stream: StreamFunction = (m, c, options) => {
 		seen.push({ model: m.id, options: options ?? {} });
@@ -146,9 +146,11 @@ test("real conversation wiring inherits live Strong retention without changing t
 	assert.deepEqual(seen.map((call) => [call.model, call.options.cacheRetention]), [["chat-model", "long"], ["chat-model", "short"]]);
 	assert.deepEqual(chatStore.getChat(chat.id)?.settings?.model, { provider: id, id: "chat-model" });
 	// The teaching agent's requests are captured outside the engine: the
-	// capture is the second request, before retention and writing context.
+	// capture is the second request, before retention and writing context,
+	// and records the retention the engine applied to it.
 	const captured = lastRequestOf(chat.id)!;
 	assert.equal(captured.modelId, `${id}:chat-model`);
+	assert.equal(captured.retention, "short");
 	assert.equal(captured.context.messages.at(-1)?.role, "toolResult");
 	assert.ok(captured.options && !Object.hasOwn(captured.options, "cacheRetention"));
 	const system = captured.context.messages[0] as { role: string; sections?: Record<string, string> };

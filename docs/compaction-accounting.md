@@ -97,35 +97,52 @@ LearnHarness retains its own educational summary prompt, plan continuity, schedu
 
 The session's conversation model writes the summary in one of two ways.
 The cut, the kept tail, the marker and its position are the same for both.
+The cached-prefix request repeats the conversation's last request, followed by the messages saved since it and one final user message holding the summary instruction.
+On a warm cache the provider bills that prefix as a cache read.
+On a miss the provider bills the whole context as a cache write, which costs more than the text request, so LearnHarness sends the cached-prefix request only when the conditions below hold.
 
-[`server/last-request.ts`](../src/server/last-request.ts) records the latest request the teaching agent sent for each chat, with its send time.
+[`server/last-request.ts`](../src/server/last-request.ts) keeps at most one request per chat: the latest one the teaching agent sent.
 Sub-agents, side chats and image preparation are not recorded.
-When that request's prompt cache entry is still warm, the summary request is that request again, followed by the messages saved since it and one final user message holding the summary instruction.
-The provider can then read the conversation's cached prefix instead of billing the old span as fresh input.
+At dispatch it reads the retention and thinking level the conversation engine applies, and asks Pi's `getPromptCacheTtlMs` for the cache lifetime.
+With no lifetime (an unknown lifetime, or retention `none`) it keeps nothing for the chat.
+Otherwise the request is pending, and nothing can read it.
+It becomes readable only when its reply stops with neither `error` nor `aborted` and reports cache read or cache write tokens; any other reply deletes it.
+A newer request replaces the chat's entry at once, so an older entry is never readable while a newer request is in flight, and an older reply cannot publish.
+An entry expires at its send time plus the cache lifetime.
+A read deletes an expired entry, every new request deletes all expired entries, and deleting a session deletes its entry.
+
+The entry keeps only request options that are plain data, change the provider request, and are not supplied by the engine: `sessionId`, `transport`, `thinkingBudgets`, `identity`, `headers`, `metadata`, `maxTokens`, `temperature`, `samplingParams`, `toolChoice` and `disableContinuation`.
+The engine supplies authentication, cache retention and reasoning again.
+The turn's abort signal, API key, callbacks and agent loop hooks are dropped.
 
 The cached-prefix request runs only when all of these hold:
 
-- A recorded request exists and came from the session's current model.
-- Pi's `getPromptCacheTtlMs` gives a cache lifetime for that model and the conversation's retention preference, and more than 10 seconds of it remain.
-- Pi's `evaluateCacheWarming` has prices for the model.
-- After its leading system message, the recorded request has one message per message of the saved record's model-facing projection before its last assistant message, with the same roles in the same order.
+1. A readable entry exists and came from the session's current model.
+2. The retention the engine would apply now is the retention the entry's request used.
+3. The thinking level the engine would apply now is the level the entry's request used.
+4. Pi's `isCacheWarmingReplayable` accepts the options the engine would send, so the thinking budget cannot change the cached prefix.
+5. More than 10 seconds of the cache lifetime remain.
+6. Pi's `evaluateCacheWarming` has prices for the model.
+7. The saved record's last model-facing assistant message is the entry's reply: the same content blocks, tool call IDs, thinking signatures, stop reason, response ID, start time, API, provider and model.
+8. After its leading system message, the entry's request equals the saved record's model-facing projection before that reply, message for message, including content, tool IDs, signatures and image data.
+9. The projected messages from that reply onward, plus the instruction, hold at most 12 content blocks. Anthropic looks back about 20 block positions from a cache breakpoint for an earlier entry, and the request moves the breakpoint from the end of the recorded request to the instruction.
 
-The request keeps the recorded system prompt, tools and messages unchanged.
-It keeps the recorded wire options, including reasoning, session ID and client identity.
-It drops the turn's abort signal and the agent loop's hooks.
-It goes through the conversation engine, so it carries the shared writing guidance and the conversation's retention preference.
-LearnHarness never executes a tool from the reply.
-
-A reply is unusable when it contains a tool call, has no text, or stops with `error`, `aborted` or `length`.
-A failed request is treated the same way.
-After an unusable reply, or when any condition above fails, the text request runs.
+When any condition fails, the text request runs.
 It serialises the span as labelled text with the summary prompt above and sends it as a one-shot request with `cacheRetention: "none"`, because nothing reads that prompt again.
 
-The marker's usage entry has one step per billed request, in the order sent.
-The cached-prefix request counts when its usage was admitted and it was not aborted.
-The text request counts when it ran.
+Sending the cached-prefix request deletes the chat's entry, whatever the outcome, so a failed attempt is never sent again.
+The request goes through the conversation engine, so it carries the shared writing guidance, the conversation's retention preference and its reasoning.
+LearnHarness never executes a tool from the reply.
+
+A cached-prefix reply is usable only when its stop reason is not `error`, `aborted` or `length`, it has no tool call, and its text holds the four section headings of the summary prompt in order, each on its own line and followed by content before the next heading or the end.
+Anything else, such as tutor chatter, a refusal written as text or a partial summary, falls back to the text request.
+
+The marker's usage entry records the cached-prefix request as a step when its reply reports any input, output, cache read or cache write tokens, whatever its stop reason.
+A request that throws adds no step, so a call the provider billed without returning usage is not recorded.
+The text request's step follows when it ran.
 When no marker is saved, no usage is recorded.
-After the marker is saved, the recorded request is cleared, because the next conversation request starts from the summary.
+A cached-prefix reply that reports no cache read tokens logs a warning naming the chat, so a cache miss is visible in the server log.
+After the marker is saved, the chat's entry is cleared, because the next conversation request starts from the summary.
 
 ### Optional reasoning-aware estimates (OpenAI Responses only)
 
