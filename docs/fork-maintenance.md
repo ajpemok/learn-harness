@@ -40,8 +40,9 @@ The [APA hyphenation principles](https://apastyle.apa.org/style-grammar-guidelin
 Retain shutdown cancellation for discovery and queued credential refreshes; closing providers only on process exit can leave Next waiting for their HTTP requests.
 
 The fork runs Pi SDK 1.6.0 for `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core`, from local commit `f7e1a993`.
-Upstream `main` is on 1.5.2, so the next upstream Pi update will conflict in `package.json` and `package-lock.json`, and in the plugin lockfiles that commit also changed.
-Keep the higher version.
+Upstream `main` was on 1.5.2 when that commit was made.
+When upstream updates Pi, compare the incoming SDK changes with `package.json`, `package-lock.json` and the plugin lockfiles that commit also changed before choosing a version.
+Do not select a version by number alone; confirm that the fork's provider, caching and compaction tests pass on it.
 
 ## Intentional Conflict Resolutions: 0.4.0
 
@@ -159,7 +160,8 @@ Two fixes were cherry-picked from upstream `main` ahead of the next release tag.
 | `8b38deb5` | `f4e2e067` | Retry transient ChatGPT model discovery failures |
 | `e3cfff6e` | `e8ff6823` | Let the Claude CLI finish retrying a dropped stream |
 
-The next tag merge will contain the same changes, so those hunks should resolve as already applied.
+Before merging the next tag, check that it contains both upstream commits with `git merge-base --is-ancestor <commit> "$TAG"`.
+After the merge, confirm that the merged code retains both fixes, because upstream may have changed the same lines again before the tag.
 
 ## Future Updates
 
