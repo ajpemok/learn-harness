@@ -56,8 +56,10 @@ const API_RATE_PROVIDERS = new Map([
  * reads as 0. The highest (major, minor) pair wins. Undefined when no id
  * matches. */
 export function newestFamilyModel(family: string, ids: readonly string[]): string | undefined {
-	const escaped = family.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const pattern = new RegExp(`^claude-${escaped}-(\\d+)(?:-(\\d{1,2}))?$`);
+	// A family is one lowercase word. "sonnet-4" would otherwise match
+	// claude-sonnet-4-5 with 5 read as the major version.
+	if (!/^[a-z]+$/.test(family)) return undefined;
+	const pattern = new RegExp(`^claude-${family}-(\\d+)(?:-(\\d{1,2}))?$`);
 	let best: { id: string; major: number; minor: number } | undefined;
 	for (const id of ids) {
 		const match = pattern.exec(id);

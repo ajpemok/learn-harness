@@ -262,6 +262,7 @@ test("a Claude Code short name selects the newest model id of its family", () =>
 	assert.equal(newestFamilyModel("haiku", ids), undefined, "dated ids are skipped");
 	assert.equal(newestFamilyModel("fable", ids), undefined, "an unknown family");
 	assert.equal(newestFamilyModel("opus", ["claude-opus-4-12", "claude-opus-4-9"]), "claude-opus-4-12", "minor versions compare as numbers");
+	assert.equal(newestFamilyModel("sonnet-4", ["claude-sonnet-4-5"]), undefined, "a family is one lowercase word");
 });
 
 test("a Claude Code short name is priced at API rates as the newest catalogue model of its family", () => {
