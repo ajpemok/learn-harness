@@ -34,6 +34,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import {
 	evaluateCacheWarming,
 	isCacheWarmingReplayable,
@@ -114,7 +115,10 @@ async function streamPrefixSummary(request: PrefixSummaryRequest, engine: PiEngi
 	return engine.streamFn(request.model, request.context, { ...request.options, signal: request.signal }).result();
 }
 
-/** The production text summarizer over the sub-agent seam. */
+/** The production text summarizer over the sub-agent seam. The runner
+ * reports a call's usage through `onUsage` before it throws on that call's
+ * error, so a failure after the provider reported tokens throws a
+ * `SummaryFailedError` carrying them. */
 export async function subagentSummarizer(prompt: string, engine: PiEngine): Promise<{ summary: string; usage: Usage }> {
 	let usage: Usage = {
 		input: 0,
@@ -124,7 +128,7 @@ export async function subagentSummarizer(prompt: string, engine: PiEngine): Prom
 		totalTokens: 0,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
-	const { text, newMessages } = await runSubagent([], {
+	const run = runSubagent([], {
 		// The engine override is always present (the chat's own conversation
 		// engine — owner ruling), so the role label never resolves an
 		// engine; "researcher" is the least-wrong existing ModelRole label
@@ -139,6 +143,14 @@ export async function subagentSummarizer(prompt: string, engine: PiEngine): Prom
 			usage = u;
 		},
 	});
+	let result: Awaited<typeof run>;
+	try {
+		result = await run;
+	} catch (err) {
+		if (reportsTokens(usage)) throw new SummaryFailedError(err instanceof Error ? err.message : String(err), usage);
+		throw err;
+	}
+	const { text, newMessages } = result;
 	// A provider-declared incomplete response is not a usable checkpoint,
 	// even when it contains nonempty text. Match Pi's compaction failure
 	// semantics: leave the existing history and prior summary untouched.
@@ -378,46 +390,31 @@ function prefixSummaryRequest(
 	};
 }
 
-/** Does the text hold the four summary headings, in order, as top-level
- * lines outside fenced code blocks and block quotes, with the first heading
- * as its first line, each heading followed by non-blank content, and no
- * other `## ` heading between them? */
+/** The text a Markdown node holds: its own value and its children's. */
+function nodeText(node: object): string {
+	const { value, children } = node as { value?: unknown; children?: readonly object[] };
+	return (typeof value === "string" ? value : "") + (children ?? []).map(nodeText).join("");
+}
+
+/** The summary headings' text without the `## ` marker. */
+const SUMMARY_HEADING_TITLES = SUMMARY_HEADINGS.map((heading) => heading.replace(/^## /, ""));
+
+/** Does the Markdown document hold the four summary sections? The parser
+ * reads the text as CommonMark. The document's first node must be the first
+ * required heading; its root-level level-2 headings must be exactly the four
+ * required ones, in order; and each section must hold a node with non-blank
+ * text after its heading. A heading inside a code block or a block quote is
+ * not a root-level heading, and an empty code block holds no text. */
 function hasSummarySections(text: string): boolean {
-	const lines = text.trim().split("\n").map((line) => line.trimEnd());
-	if (lines[0] !== SUMMARY_HEADINGS[0]) return false;
-	// The top-level lines: those outside fenced code blocks and block quotes.
-	const topLevel: boolean[] = [];
-	let fence: { char: string; length: number } | null = null;
-	for (const line of lines) {
-		const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-		if (fence) {
-			topLevel.push(false);
-			if (marker && marker[0] === fence.char && marker.length >= fence.length && !line.trim().slice(marker.length).trim()) fence = null;
-			continue;
-		}
-		if (marker) {
-			fence = { char: marker[0]!, length: marker.length };
-			topLevel.push(false);
-			continue;
-		}
-		topLevel.push(!/^ {0,3}>/.test(line));
-	}
-	let heading = 0;
-	let hasContent = false;
-	for (const [i, line] of lines.entries()) {
-		if (i === 0) continue;
-		const isHeading = topLevel[i] && line.startsWith("## ");
-		if (isHeading && heading < SUMMARY_HEADINGS.length - 1) {
-			// Between two required headings, the next top-level `## ` heading
-			// must be the next required one, after content.
-			if (line !== SUMMARY_HEADINGS[heading + 1] || !hasContent) return false;
-			heading++;
-			hasContent = false;
-			continue;
-		}
-		if (line.trim()) hasContent = true;
-	}
-	return heading === SUMMARY_HEADINGS.length - 1 && hasContent;
+	const nodes = fromMarkdown(text).children;
+	const first = nodes[0];
+	if (!first || first.type !== "heading" || first.depth !== 2 || nodeText(first) !== SUMMARY_HEADING_TITLES[0]) return false;
+	const headings = nodes.flatMap((node, i) => (node.type === "heading" && node.depth === 2 ? [i] : []));
+	if (headings.length !== SUMMARY_HEADING_TITLES.length) return false;
+	if (headings.some((at, k) => nodeText(nodes[at]!) !== SUMMARY_HEADING_TITLES[k])) return false;
+	return headings.every((at, k) =>
+		nodes.slice(at + 1, headings[k + 1] ?? nodes.length).some((node) => nodeText(node).trim() !== ""),
+	);
 }
 
 /** The summary in a prefix reply, or null when the reply is unusable: an
@@ -652,14 +649,19 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		clearLastRequest(chatId);
 		// The money channel: the summary is a real model call on the
 		// session's own engine — its usage keys to the marker (provenance:
-		// the transcript shows the compaction divider at the marker).
-		deps.chatStore.appendTurnUsage(chatId, {
-			id: crypto.randomUUID(),
-			messageId: marker.id,
-			at: details.at,
-			model: deps.modelId,
-			steps: billed.map(callUsage),
-		});
+		// the transcript shows the compaction divider at the marker). A call
+		// that reported no tokens is not a step, and with no step there is no
+		// entry.
+		const steps = billed.filter(reportsTokens);
+		if (steps.length) {
+			deps.chatStore.appendTurnUsage(chatId, {
+				id: crypto.randomUUID(),
+				messageId: marker.id,
+				at: details.at,
+				model: deps.modelId,
+				steps: steps.map(callUsage),
+			});
+		}
 		// Notify-then-fetch: the record gained the marker (the client's
 		// dividers appear) and the status event ends the send gate.
 		emit("record-changed", { chatId });

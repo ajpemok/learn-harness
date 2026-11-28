@@ -776,7 +776,12 @@ describe("prefix reply validation", () => {
 		["an empty last section", reply([fauxText(`${sections([learner, arc, plan])}\n\n${moment}\n\n`)])],
 		["a heading inside a line", reply([fauxText(SUMMARY.replace(`${arc}\n`, `See ${arc}\n`))])],
 		["a preamble before the first heading", reply([fauxText(`Here is the summary.\n\n${SUMMARY}`)])],
-		["an indented heading",reply([fauxText(SUMMARY.replace(`${arc}\n`, `  ${arc}\n`))])],
+		["a heading in an indented code block", reply([fauxText(SUMMARY.replace(`${arc}\n`, `    ${arc}\n`))])],
+		["an extra heading after the last section", reply([fauxText(`${SUMMARY}\n\n## Notes\nLast words.`)])],
+		["an empty last section followed by an extra heading", reply([fauxText(`${sections([learner, arc, plan])}\n\n${moment}\n\n## Notes\nLast words.`)])],
+		["a section whose only content is an empty fenced block", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 2 ? "```\n```" : "content")))])],
+		["a section whose only content is a bare fence", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 3 ? "~~~" : "content")))])],
+		["a section whose only content is a thematic break", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 0 ? "---\n" : "content")))])],
 		["headings inside a fenced code block", reply([fauxText(`${learner}\nSee below.\n\n\`\`\`\n${sections([arc, plan, moment])}\n\`\`\`\n`)])],
 		["headings inside a tilde fence", reply([fauxText(`${learner}\nSee below.\n\n~~~~md\n${sections([arc, plan, moment])}\n~~~~\n`)])],
 		["a block-quoted heading", reply([fauxText(SUMMARY.replace(`${plan}\n`, `> ${plan}\n`))])],
@@ -805,9 +810,9 @@ describe("prefix reply validation", () => {
 		assert.ok(summaryOf(chatId).endsWith(SUMMARY));
 	});
 
-	it("a fenced block, a block quote or a heading after the last section stays inside a valid summary", async () => {
-		const body = (i: number) => (i === 1 ? "Worked example:\n```\n## not a heading\n```\n> A quoted remark." : `Section ${i + 1} content.`);
-		const text = `\n\n${sections(SUMMARY_HEADINGS, body)}\n\n## Notes\nLast words.`;
+	it("a fenced block, a block quote or a level-3 heading stays inside a valid summary", async () => {
+		const body = (i: number) => (i === 1 ? "Worked example:\n```\n## not a heading\n```\n> ## A quoted remark." : i === 3 ? "### Next step\nFractions." : `Section ${i + 1} content.`);
+		const text = `\n\n${sections(SUMMARY_HEADINGS, body)}`;
 		const { chatId, captured } = fixture("validation fenced content");
 		const { deps, calls } = depsFor(chatId, captured, {}, reply([fauxText(text)]));
 		await ensureCompacted(deps, chatId);
@@ -992,6 +997,73 @@ describe("the prefix summary deadline", () => {
 		assert.equal(signals.length, 1);
 		assert.ok(signals[0] instanceof AbortSignal);
 		assert.ok(summaryOf(f.chatId).endsWith(SUMMARY));
+	});
+});
+
+// ── usage on every text summary exit ────────────────────────────────────────
+
+describe("text summary usage", () => {
+	/** A provider whose one reply is `reply`, and an engine on it. The faux
+	 * provider counts the prompt and output tokens itself. */
+	function replyingEngine(id: string, reply: () => AssistantMessage) {
+		const model = { ...MODEL, provider: id };
+		const stream: StreamFunction = (m, c, options) => {
+			faux.setResponses([reply()]);
+			return faux.streamSimple(m, c, options);
+		};
+		piModels().setProvider(createProvider({ id, models: [model], auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } }, api: { stream, streamSimple: stream } }));
+		return piEngineForSpec({ provider: id, id: MODEL.id, thinkingLevel: "off" }, true, undefined, () => "none");
+	}
+
+	it("the production text summariser surfaces the usage of an error reply", async () => {
+		const id = "error-usage-fixture";
+		try {
+			const engine = replyingEngine(id, () => withUsage(fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded" }), usage(700, 3)));
+			const failure = await subagentSummarizer("Summarise.", engine).then(() => null, (err: unknown) => err);
+			assert.ok(failure instanceof SummaryFailedError);
+			assert.equal(failure.message, "overloaded");
+			assert.ok(failure.usage.input > 0, "the prompt tokens the provider reported");
+		} finally {
+			piModels().deleteProvider(id);
+		}
+	});
+
+	it("an error reply with usage from the production summariser is recorded as an attempt", async () => {
+		const id = "error-attempt-fixture";
+		try {
+			const textSummaryEngine = replyingEngine(id, () => withUsage(fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded" }), usage(700, 3)));
+			const f = fixture("text error attempt");
+			const { deps } = depsFor(f.chatId, undefined, { textSummaryEngine, summarize: undefined });
+			await ensureCompacted({ ...deps, summarize: subagentSummarizer }, f.chatId);
+			const record = chatStore.getChat(f.chatId)!;
+			assert.equal(activeCompactionOf(record.messages), null);
+			assert.deepEqual(record.turns?.map((turn) => turn.kind), ["compaction-attempt"]);
+			const [step, ...others] = stepsOf(f.chatId);
+			assert.equal(others.length, 0);
+			assert.ok(step![0]! > 0, "the error reply's prompt tokens");
+		} finally {
+			piModels().deleteProvider(id);
+		}
+	});
+
+	it("a call that reported no tokens is not a step, on success or failure", async () => {
+		const ok = fixture("zero steps success");
+		const okDeps = depsFor(ok.chatId, ok.captured, { summarize: async () => ({ summary: "TEXT SUMMARY", usage: zeroUsage() }) },
+			() => withUsage(fauxAssistantMessage("Let's continue."), usage(10, 20, 50_000)));
+		await ensureCompacted(okDeps.deps, ok.chatId);
+		assert.ok(summaryOf(ok.chatId).endsWith("TEXT SUMMARY"));
+		assert.deepEqual(stepsOf(ok.chatId), [[10, 20, 50_000]], "the zero-token text call is not a step");
+
+		const none = fixture("zero steps none");
+		const noneDeps = depsFor(none.chatId, undefined, { summarize: async () => ({ summary: "TEXT SUMMARY", usage: zeroUsage() }) });
+		await ensureCompacted(noneDeps.deps, none.chatId);
+		assert.ok(summaryOf(none.chatId).endsWith("TEXT SUMMARY"));
+		assert.equal(chatStore.getChat(none.chatId)!.turns?.length ?? 0, 0, "no step: no entry");
+
+		const failed = fixture("zero steps failure");
+		const failedDeps = depsFor(failed.chatId, undefined, { summarize: async () => { throw new SummaryFailedError("incomplete", zeroUsage()); } });
+		await ensureCompacted(failedDeps.deps, failed.chatId);
+		assert.equal(chatStore.getChat(failed.chatId)!.turns?.length ?? 0, 0);
 	});
 });
 
