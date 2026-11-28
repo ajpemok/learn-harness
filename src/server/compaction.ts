@@ -75,6 +75,7 @@ import type { ChatStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
 import { clearLastRequest, credentialFingerprint, monotonicNow, resolveRetention, type LastRequest } from "./last-request.ts";
+import { serverIsShuttingDown } from "./shutdown.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 
 /** The summarizer's system prompt — server-owned operational framing,
@@ -403,6 +404,19 @@ function nodeText(node: object): string {
 	return (typeof value === "string" ? value : "") + (children ?? []).map(nodeText).join("");
 }
 
+/** The readable text a Markdown node holds: the values of its text, inline
+ * code and code block nodes. Raw HTML, HTML comments included, holds none. */
+function readableText(node: object): string {
+	const { type, value, children } = node as { type?: unknown; value?: unknown; children?: readonly object[] };
+	if (type === "text" || type === "inlineCode" || type === "code") return typeof value === "string" ? value : "";
+	return (children ?? []).map(readableText).join("");
+}
+
+/** A heading's text with each typographic apostrophe (U+2019) read as `'`. */
+function headingTitle(node: object): string {
+	return nodeText(node).replaceAll("’", "'");
+}
+
 /** The summary headings' text without the `## ` marker. */
 const SUMMARY_HEADING_TITLES = SUMMARY_HEADINGS.map((heading) => heading.replace(/^## /, ""));
 
@@ -410,17 +424,18 @@ const SUMMARY_HEADING_TITLES = SUMMARY_HEADINGS.map((heading) => heading.replace
  * reads the text as CommonMark. The document's first node must be the first
  * required heading; its root-level level-2 headings must be exactly the four
  * required ones, in order; and each section must hold a node with non-blank
- * text after its heading. A heading inside a code block or a block quote is
- * not a root-level heading, and an empty code block holds no text. */
+ * readable text after its heading. A heading inside a code block or a block
+ * quote is not a root-level heading, an empty code block holds no text, and
+ * an HTML comment is not readable text. */
 function hasSummarySections(text: string): boolean {
 	const nodes = fromMarkdown(text).children;
 	const first = nodes[0];
-	if (!first || first.type !== "heading" || first.depth !== 2 || nodeText(first) !== SUMMARY_HEADING_TITLES[0]) return false;
+	if (!first || first.type !== "heading" || first.depth !== 2 || headingTitle(first) !== SUMMARY_HEADING_TITLES[0]) return false;
 	const headings = nodes.flatMap((node, i) => (node.type === "heading" && node.depth === 2 ? [i] : []));
 	if (headings.length !== SUMMARY_HEADING_TITLES.length) return false;
-	if (headings.some((at, k) => nodeText(nodes[at]!) !== SUMMARY_HEADING_TITLES[k])) return false;
+	if (headings.some((at, k) => headingTitle(nodes[at]!) !== SUMMARY_HEADING_TITLES[k])) return false;
 	return headings.every((at, k) =>
-		nodes.slice(at + 1, headings[k + 1] ?? nodes.length).some((node) => nodeText(node).trim() !== ""),
+		nodes.slice(at + 1, headings[k + 1] ?? nodes.length).some((node) => readableText(node).trim() !== ""),
 	);
 }
 
@@ -600,6 +615,9 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 			: null;
 		// Nothing is summarised, so no running status is announced.
 		if (!built && deps.requirePrefix) return;
+		// Idle compaction sends nothing once the server drains. No await
+		// separates this check from sending the prefix request below.
+		if (deps.requirePrefix && serverIsShuttingDown()) return;
 		emit("compaction-changed", { chatId, running: true });
 		announced = true;
 		if (built) {

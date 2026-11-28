@@ -140,11 +140,13 @@ An older reply cannot publish over a newer request.
 
 Each entry is bound to the credential that made it.
 At dispatch the capture asks Pi's `Models.getAuth` for the credential it resolves for the provider, and stores a SHA-256 hash of the resolved auth values and provider configuration, never the secret.
+The hash sorts the header and configuration keys, so the same credential always gives the same hash.
 For Anthropic, Pi resolves a stored credential first, then `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and the workload identity federation settings, in that order.
 A key saved under **Settings → Providers** reaches Pi through the process environment.
 When Pi resolves no credential, the entry is never published.
 Before a refresh and before a cached-prefix request, the server computes the fingerprint again.
-When it differs or cannot be computed, the server deletes the entry and sends nothing, so a learner who replaces the key during a pause is never charged for the old conversation under the new key.
+When it differs or cannot be computed, the server deletes the entry and sends nothing, so a learner who replaces the key during a pause is not charged for the old conversation under the new key.
+This check and the provider's own credential lookup for the request are separate steps, so a key replaced in the instant between them is not caught.
 
 Each entry also has a generation number, and each new request takes a higher one.
 A refresh extends, deletes or reschedules an entry only while the chat's current entry has the generation it replayed.
@@ -170,7 +172,7 @@ The cached-prefix request runs only when all of these hold:
 7. The saved record's last model-facing assistant message is the entry's reply: the same content blocks, tool call IDs, thinking signatures, stop reason, response ID, start time, API, provider and model.
 8. After its leading system message, the entry's request equals the saved record's model-facing projection before that reply, message for message, including content, tool IDs, signatures and image data.
 9. The projected messages from that reply onward, plus the instruction, count at most 12 blocks. A tool result counts one for its wrapper, one per content block and one more per image block, because Pi's conversion can wrap the result and move its images. Every other message counts its content blocks, and string content counts one. The instruction counts one. Anthropic looks back about 20 block positions from a cache breakpoint for an earlier entry, and the request moves the breakpoint from the end of the recorded request to the instruction.
-10. The appended messages do not add the request's first image block. When the recorded request has no image block and the messages after it have one, counting images inside tool results, the text request runs.
+10. The appended messages do not add the request's first image block. When the recorded request has no image block and the messages after it have one, counting images inside tool results, a size-triggered compaction sends the text request instead and idle compaction sends nothing.
 11. The credential Pi resolves now has the fingerprint the entry stored. Otherwise the server also deletes the entry.
 
 When any condition fails, a size-triggered compaction sends the text request, and idle compaction sends nothing.
@@ -194,8 +196,9 @@ A cached-prefix reply is usable only when all of these hold:
 - No other model served it: its `responseModel`, when Pi reports one, is the requested model id.
 - Its text, read as CommonMark by `mdast-util-from-markdown` (the parser [`core/content-reader.ts`](../src/core/content-reader.ts) uses), starts with the first section heading as the document's first node.
 - The four section headings are root-level level-2 headings, in order, and the document has no other root-level level-2 heading, before, between or after them.
-- Each section holds at least one node with non-blank text after its heading. An empty code block or a bare fence holds no text.
+- Each section holds at least one node with non-blank readable text after its heading: text, inline code or a code block's contents. An empty code block or a bare fence holds no text, and raw HTML, such as an HTML comment, does not count.
 
+A heading that uses the typographic apostrophe (U+2019) in place of `'` matches the required heading.
 A heading inside a fenced or indented code block or a block quote is not a root-level heading.
 Anything else, such as tutor chatter, a refusal written as text, a partial summary, headings quoted inside a code block or an extra section, makes the reply unusable.
 An unusable, failed, timed-out or aborted reply sends a size-triggered compaction to the text request, so that compaction sends two requests.
@@ -262,10 +265,16 @@ That is 270 seconds for a five-minute entry and 54 minutes for a one-hour entry.
 With no capture, or when that moment has already passed, it sets no timer.
 While a turn runs for the chat or the server drains for shutdown, settling schedules nothing.
 
-A turn waits for a refresh in flight to settle before the turn-start compaction gate, and leaves the timer in place.
+When a turn's input arrives, the server holds the chat's idle policy until the turn is admitted or the input is refused.
+While the chat is held, the policy sends no refresh and starts no idle compaction, so neither runs beside the turn's preflight or its compaction gate.
+Two inputs for the same chat each take and release their own hold.
+The turn waits for a refresh in flight to settle before the turn-start compaction gate, and leaves the timer in place.
 Once the turn is admitted and owns the chat, the server clears the timer, aborts a refresh in flight and waits until that refresh has settled and recorded its usage.
-The turn's first request goes out only after that.
-An input refused before admission, such as a stale answer or a second turn for the same chat, leaves the timer in place for the rest of the pause.
+Then it releases the hold, and the turn's first request goes out only after that.
+An input refused before admission, such as a stale answer or a second turn for the same chat, releases the hold and leaves the timer in place for the rest of the pause.
+Either wait ends 5 seconds after the refresh is aborted, by the cancel or by the refresh's 60-second deadline, even when the refresh has not settled by then.
+The server then logs a warning naming the chat, and the turn goes ahead.
+A refresh that settles later still records its usage under the message it noted before it was sent, and changes neither the capture nor the timer.
 Deleting the session clears the timer and aborts a refresh in flight, and server shutdown clears every timer and aborts every refresh.
 
 When the timer fires, the server first computes the fingerprint of the credential Pi resolves now.
@@ -276,7 +285,9 @@ Then each of these stops the policy for the session until the next turn settles:
 3. No window has the app open, counted as open `/api/events` subscriptions.
 4. The conversation no longer resolves, resolves to a model other than the captured one, or its connection does not allow background use.
 
-No await separates these checks from sending the refresh.
+Immediately before it sends a refresh or starts an idle compaction, the server checks the hold.
+No await separates these checks from that send.
+When the chat is held, the server sends nothing and checks again 5 seconds later, provided the capture is still alive at that time; otherwise it stops.
 
 #### The Refresh Request
 
@@ -304,6 +315,9 @@ Any other outcome is a miss: the provider wrote some or all of the context to th
 On a miss the server logs a warning naming the chat, with both numbers when the reply finished, deletes the capture and stops, and no idle compaction follows.
 A reply whose `responseModel` differs from the requested model id records its usage under `<provider>:<responseModel>`.
 A refresh that a new turn aborts records its usage when it reported any, and stops without a warning.
+A refresh has its own 60-second deadline.
+When it has not settled by then, the server aborts it and treats it as a miss: it logs a warning naming the chat, deletes the capture and stops.
+Usage the aborted request reports is still recorded.
 
 A refresh acts only on the capture it replayed.
 When a newer conversation request has replaced that capture, the refresh neither extends nor deletes the newer one and schedules nothing.
@@ -316,6 +330,7 @@ The compaction uses the settle kick's dependencies with that smaller trigger and
 With `requirePrefix`, compaction summarises only on the cached-prefix request, which runs when conditions 1 to 11 above hold.
 Otherwise nothing is summarised, no compaction status is announced and the record is unchanged.
 Idle compaction never sends the text request, so it sends one request at most.
+When the server starts draining for shutdown before the request is sent, idle compaction sends nothing and saves no marker.
 An unusable, failed, timed-out or aborted prefix reply ends the compaction without a marker, and its reported usage becomes a `compaction-attempt` entry.
 Idle compaction joins the in-flight registry the settle kick uses, so the next turn-start gate waits for it.
 Nothing is scheduled after it.

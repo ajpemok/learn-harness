@@ -24,14 +24,21 @@
  * clock change cannot move a timer or extend the warm window.
  *
  * One record per chat holds its timer and the refresh in flight. chat-handler
- * schedules at turn settle; it waits for a refresh in flight before its
- * compaction gate, and cancels once the turn is admitted, waiting until a
- * refresh in flight has settled before the turn sends anything. Session
- * deletion cancels; server shutdown clears every record. A refresh never
- * overlaps a turn or a compaction for the same chat: the check tests both
- * immediately before it sends, the cancel waits for a refresh in flight, and
- * nothing is scheduled while a turn runs, while the server drains, or after
- * an idle compaction starts.
+ * schedules at turn settle. While it admits a turn's input it holds the chat
+ * (`holdCacheIdle`): it waits for a refresh in flight before its compaction
+ * gate, and cancels once the turn is admitted, waiting until a refresh in
+ * flight has settled before the turn sends anything. Session deletion
+ * cancels; server shutdown clears every record. A refresh never overlaps a
+ * turn or a compaction for the same chat: immediately before it sends a
+ * refresh or starts an idle compaction, the check tests for a running turn,
+ * a compaction in flight and a hold, with no await after the test. A timer
+ * that fires while the chat is held checks again 5 seconds later. The cancel
+ * waits for a refresh in flight, and nothing is scheduled while a turn runs,
+ * while the server drains, or after an idle compaction starts.
+ *
+ * A refresh that has not settled after 60 seconds is aborted and counts as a
+ * miss. A wait for a refresh ends 5 seconds after the refresh is aborted,
+ * even when its stream has not settled by then.
  *
  * A refresh acts on the capture it replayed. Each capture has a generation
  * number, and a refresh extends the capture, clears it or schedules the next
@@ -117,11 +124,26 @@ export interface CacheIdleHost {
 	clock?: IdleClock;
 }
 
+/** A refresh that has not settled after this long is aborted and counts as
+ *  a miss. */
+export const REFRESH_DEADLINE_MS = 60_000;
+
+/** A wait for an aborted refresh ends this long after the abort. */
+export const ABORTED_REFRESH_WAIT_MS = 5_000;
+
+/** A timer that fires while the chat is held checks again after this long. */
+export const HELD_RETRY_MS = 5_000;
+
 /** A refresh in flight. */
 interface Refresh {
+	/** Aborts the refresh when a turn, a deletion, shutdown or the deadline
+	 *  forgets the record. */
 	controller: AbortController;
 	/** Resolves once the refresh has settled and its usage is recorded. */
 	settled: Promise<void>;
+	/** Resolves `ABORTED_REFRESH_WAIT_MS` after the refresh's request is
+	 *  aborted, unless the refresh has settled by then. */
+	abandoned: Promise<void>;
 }
 
 interface IdleState {
@@ -133,7 +155,7 @@ interface IdleState {
 
 // Next route handlers can load separate module instances, so the records
 // live on globalThis (the registry pattern of compaction.ts).
-const g = globalThis as typeof globalThis & { __lhCacheIdle?: Map<string, IdleState> };
+const g = globalThis as typeof globalThis & { __lhCacheIdle?: Map<string, IdleState>; __lhCacheIdleHolds?: Map<string, number> };
 function chats(): Map<string, IdleState> {
 	if (!g.__lhCacheIdle) {
 		g.__lhCacheIdle = new Map();
@@ -142,16 +164,48 @@ function chats(): Map<string, IdleState> {
 	return g.__lhCacheIdle;
 }
 
-/** Clear the record's timer, abort its refresh and forget it. Resolves once
- *  the aborted refresh has settled, at once when there was none. */
-function release(chatId: string, state: IdleState): Promise<void> {
+/** The number of holds taken on each held chat. */
+function holds(): Map<string, number> {
+	return (g.__lhCacheIdleHolds ??= new Map());
+}
+
+/** Hold the chat while a turn's input is admitted: while any hold is taken,
+ *  the manager sends no refresh and starts no idle compaction for the chat.
+ *  Holds nest. Returns the release; a second call to it does nothing. */
+export function holdCacheIdle(chatId: string): () => void {
+	holds().set(chatId, (holds().get(chatId) ?? 0) + 1);
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		const left = (holds().get(chatId) ?? 1) - 1;
+		if (left > 0) holds().set(chatId, left);
+		else holds().delete(chatId);
+	};
+}
+
+/** Does any hold on the chat remain? */
+export function cacheIdleHeld(chatId: string): boolean {
+	return holds().has(chatId);
+}
+
+/** Wait until the refresh has settled, but no longer than
+ *  `ABORTED_REFRESH_WAIT_MS` after its request was aborted. */
+async function refreshWait(chatId: string, refresh: Refresh): Promise<void> {
+	const settled = await Promise.race([refresh.settled.then(() => true), refresh.abandoned.then(() => false)]);
+	if (!settled) console.warn(`[chat ${chatId}] an aborted prompt cache refresh had not settled ${ABORTED_REFRESH_WAIT_MS / 1000} seconds after its abort; stopped waiting for it`);
+}
+
+/** Clear the record's timer, abort its refresh and forget it. Returns the
+ *  aborted refresh, if there was one. */
+function release(chatId: string, state: IdleState): Refresh | undefined {
 	if (state.timer !== undefined) state.clock.clearTimer(state.timer);
 	state.timer = undefined;
-	const settled = state.refresh?.settled;
-	state.refresh?.controller.abort();
+	const refresh = state.refresh;
+	refresh?.controller.abort();
 	state.refresh = undefined;
 	if (chats().get(chatId) === state) chats().delete(chatId);
-	return settled ?? Promise.resolve();
+	return refresh;
 }
 
 /** Does the chat have an idle timer or a refresh in flight? */
@@ -160,23 +214,25 @@ export function cacheIdlePending(chatId: string): boolean {
 }
 
 /** Wait until the chat's refresh in flight, if any, has settled and its
- *  usage is recorded. The timer stays. Called before the turn-start
- *  compaction gate. */
+ *  usage is recorded (`refreshWait`). The timer stays. Called before the
+ *  turn-start compaction gate. */
 export function awaitCacheRefresh(chatId: string): Promise<void> {
-	return chats().get(chatId)?.refresh?.settled ?? Promise.resolve();
+	const refresh = chats().get(chatId)?.refresh;
+	return refresh ? refreshWait(chatId, refresh) : Promise.resolve();
 }
 
 /** Clear the chat's timer and abort its refresh in flight. Resolves once that
- *  refresh has settled and its usage is recorded. Called when a turn is
- *  admitted and when the session is deleted. */
+ *  refresh has settled and its usage is recorded (`refreshWait`). Called
+ *  when a turn is admitted and when the session is deleted. */
 export function cancelCacheIdle(chatId: string): Promise<void> {
 	const state = chats().get(chatId);
-	return state ? release(chatId, state) : Promise.resolve();
+	const refresh = state ? release(chatId, state) : undefined;
+	return refresh ? refreshWait(chatId, refresh) : Promise.resolve();
 }
 
 /** Clear every timer and abort every refresh (server shutdown). */
 export function cancelAllCacheIdle(): void {
-	for (const [chatId, state] of [...chats()]) void release(chatId, state);
+	for (const [chatId, state] of [...chats()]) release(chatId, state);
 }
 
 /** Time the chat's idle check for just before its captured request's cache
@@ -201,7 +257,7 @@ function arm(chatId: string, state: IdleState, entry: LastRequest): void {
 	const delay = getCacheWarmingDelayMs(entry.lifetimeMs);
 	const wait = delay === undefined ? 0 : entry.sentAt + delay - state.clock.now();
 	if (wait <= 0) {
-		void release(chatId, state);
+		release(chatId, state);
 		return;
 	}
 	state.timer = state.clock.setTimer(() => check(chatId, state), wait);
@@ -215,7 +271,7 @@ async function check(chatId: string, state: IdleState): Promise<void> {
 		await decide(chatId, state);
 	} catch (err) {
 		console.error(`[chat ${chatId}] idle cache check failed:`, err);
-		void release(chatId, state);
+		release(chatId, state);
 	}
 }
 
@@ -236,7 +292,8 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 	const entry = lastRequestOf(chatId, now);
 	if (!entry || entry.generation !== captured.generation) return stop();
 	// 2. A turn or a compaction owns the chat, or the server drains; the next
-	// settle schedules again.
+	// settle schedules again. A hold is tested immediately before the send
+	// below.
 	if (isTurnRunning(chatId) || compactionInFlight(chatId) || serverIsShuttingDown()) return stop();
 	// 3. No window is open, so nobody is about to resume.
 	if (connectedWindows() === 0) return stop();
@@ -260,12 +317,29 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 			clearLastRequest(chatId, entry.generation);
 			return stop();
 		}
+		// A turn's input is being admitted: check again later. No await
+		// separates this test from sending the refresh.
+		if (cacheIdleHeld(chatId)) return retryWhileHeld(chatId, state, entry, now);
 		return refresh(chatId, state, entry, engine);
 	}
-	stop();
-	// 7. Compact once; nothing is scheduled after it.
-	if (settings.compaction.idleCompaction) compactIdle(chatId, host, settings.compaction.idleThresholdTokens);
+	// 7. Compact once; nothing is scheduled after it. A held chat is checked
+	// again later. No await separates the hold test from starting the
+	// compaction.
+	if (settings.compaction.idleCompaction) {
+		if (cacheIdleHeld(chatId)) return retryWhileHeld(chatId, state, entry, now);
+		stop();
+		compactIdle(chatId, host, settings.compaction.idleThresholdTokens);
+		return;
+	}
 	// 8. Otherwise nothing.
+	stop();
+}
+
+/** Set the record's timer to check again `HELD_RETRY_MS` from now when the
+ *  capture is still alive at that time; otherwise forget the record. */
+function retryWhileHeld(chatId: string, state: IdleState, entry: LastRequest, now: number): void {
+	if (entry.expiresAt <= now + HELD_RETRY_MS) return void release(chatId, state);
+	state.timer = state.clock.setTimer(() => check(chatId, state), HELD_RETRY_MS);
 }
 
 /** Does every warming precondition hold? The window runs from the last real
@@ -289,10 +363,31 @@ function lastAssistantId(chatStore: ChatStore, chatId: string): string | undefin
 
 /** Send one refresh and act on its reply. */
 async function refresh(chatId: string, state: IdleState, entry: LastRequest, engine: PiEngine): Promise<void> {
+	const { clock } = state;
 	const controller = new AbortController();
+	const deadline = new AbortController();
+	// A cancel or the deadline aborts the request.
+	const signal = AbortSignal.any([controller.signal, deadline.signal]);
 	let settle: () => void = () => {};
-	const handle: Refresh = { controller, settled: new Promise<void>((resolve) => { settle = resolve; }) };
+	let abandon: () => void = () => {};
+	const handle: Refresh = {
+		controller,
+		settled: new Promise<void>((resolve) => { settle = resolve; }),
+		abandoned: new Promise<void>((resolve) => { abandon = resolve; }),
+	};
 	state.refresh = handle;
+	let abortTimer: unknown;
+	signal.addEventListener("abort", () => { abortTimer = clock.setTimer(async () => abandon(), ABORTED_REFRESH_WAIT_MS); }, { once: true });
+	// At the deadline the request is aborted and the refresh is a miss: it
+	// warns, clears the capture and forgets the record. Usage the request
+	// reports afterwards is still recorded.
+	const deadlineTimer = clock.setTimer(async () => {
+		deadline.abort();
+		if (state.refresh !== handle || chats().get(chatId) !== state) return;
+		console.warn(`[chat ${chatId}] prompt cache refresh did not finish within ${REFRESH_DEADLINE_MS / 1000} seconds; idle warming stops until the next turn`);
+		clearLastRequest(chatId, entry.generation);
+		release(chatId, state);
+	}, REFRESH_DEADLINE_MS);
 	// The usage entry keys to the last assistant message before the refresh
 	// is sent, so a turn that starts meanwhile cannot take it.
 	const messageId = lastAssistantId(state.host.chatStore, chatId);
@@ -302,7 +397,7 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 		let reply: AssistantMessage | undefined;
 		let failure: unknown;
 		try {
-			reply = await engine.streamFn(entry.model, entry.context, getCacheWarmingRequestOptions(entry.options ?? {}, controller.signal)).result();
+			reply = await engine.streamFn(entry.model, entry.context, getCacheWarmingRequestOptions(entry.options ?? {}, signal)).result();
 		} catch (err) {
 			failure = err;
 		}
@@ -311,13 +406,13 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 		const served = reply?.responseModel;
 		const otherModel = served !== undefined && served !== entry.model.id ? served : undefined;
 		if (reply && reportsTokens(reply.usage)) recordRefresh(state, chatId, messageId, otherModel === undefined ? entry.modelId : `${entry.model.provider}:${otherModel}`, reply.usage);
-		// A new turn, a deletion or shutdown aborted the refresh and forgot the
-		// record: stop quietly.
+		// A new turn, a deletion, shutdown or the deadline aborted the refresh
+		// and forgot the record: stop quietly.
 		if (controller.signal.aborted || chats().get(chatId) !== state) return;
 		if (otherModel !== undefined) {
 			console.warn(`[chat ${chatId}] prompt cache refresh was served by ${otherModel} instead of ${entry.model.id}; idle warming stops until the next turn`);
 			clearLastRequest(chatId, entry.generation);
-			void release(chatId, state);
+			release(chatId, state);
 			return;
 		}
 		const finished = reply && reply.stopReason !== "error" && reply.stopReason !== "aborted";
@@ -329,7 +424,7 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 			// A newer capture replaced the replayed one: leave it alone.
 			const refreshed = refreshLastRequest(chatId, entry.generation, sentAt, dispatchedAt) ? lastRequestOf(chatId, state.clock.now()) : undefined;
 			if (refreshed) arm(chatId, state, refreshed);
-			else void release(chatId, state);
+			else release(chatId, state);
 			return;
 		}
 		// A miss wrote the context to the cache again at full price, or the
@@ -337,8 +432,10 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 		if (finished) console.warn(`[chat ${chatId}] prompt cache refresh read ${cacheRead} cached tokens of the ${promptTokens}-token captured prompt; idle warming stops until the next turn`);
 		else console.warn(`[chat ${chatId}] prompt cache refresh failed; idle warming stops until the next turn`, ...(failure === undefined ? [] : [failure]));
 		clearLastRequest(chatId, entry.generation);
-		void release(chatId, state);
+		release(chatId, state);
 	} finally {
+		clock.clearTimer(deadlineTimer);
+		if (abortTimer !== undefined) clock.clearTimer(abortTimer);
 		settle();
 	}
 }

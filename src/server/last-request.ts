@@ -172,17 +172,25 @@ function nextGeneration(): number {
  * credential when one exists, otherwise ANTHROPIC_AUTH_TOKEN, then
  * ANTHROPIC_OAUTH_TOKEN, then ANTHROPIC_API_KEY, then the workload identity
  * federation settings. Undefined when Pi resolves no credential or the
- * resolution fails. The secret itself is never kept. */
+ * resolution fails. The secret itself is never kept. The key order of the
+ * headers and the configuration values does not change the digest. */
 export async function credentialFingerprint(provider: string): Promise<string | undefined> {
 	try {
 		const resolved = await piModels().getAuth(provider);
 		if (!resolved) return undefined;
 		const { apiKey, headers, baseUrl } = resolved.auth;
-		const value = JSON.stringify({ apiKey: apiKey ?? null, headers: headers ?? null, baseUrl: baseUrl ?? null, env: resolved.env ?? null });
+		// The fields go in a fixed order; the headers and configuration values
+		// go as [key, value] pairs sorted by key.
+		const value = JSON.stringify({ apiKey: apiKey ?? null, headers: sortedEntries(headers), baseUrl: baseUrl ?? null, env: sortedEntries(resolved.env) });
 		return createHash("sha256").update(value).digest("hex");
 	} catch {
 		return undefined;
 	}
+}
+
+/** The record's [key, value] pairs sorted by key; null without a record. */
+function sortedEntries(record: Readonly<Record<string, unknown>> | undefined): [string, unknown][] | null {
+	return record ? Object.entries(record).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) : null;
 }
 
 /** The monotonic clock the capture and its readers use by default. */
