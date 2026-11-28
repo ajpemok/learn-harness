@@ -26,11 +26,12 @@
  * compaction always) and the conversation's prompt cache is still warm, the
  * summary request is the conversation's last request plus the messages since
  * and one instruction, so the provider reads the cached prefix. Otherwise, or
- * when that reply is unusable, the zero-tool one-shot sub-agent summarises
- * the span as text without requesting caching. Usage lands in the chat's
- * append-only turns log (the money channel) keyed by the marker's id; a
- * compaction that saves no marker records its billed calls as a
- * compaction-attempt entry.
+ * when that reply is unusable, a size-triggered compaction has the zero-tool
+ * one-shot sub-agent summarise the span as text without requesting caching.
+ * Idle compaction sends the prefix request only, so it sends one request at
+ * most. Usage lands in the chat's append-only turns log (the money channel)
+ * keyed by the marker's id; a compaction that saves no marker records its
+ * billed calls as a compaction-attempt entry.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -73,7 +74,7 @@ import { emit } from "../core/events.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
-import { clearLastRequest, monotonicNow, resolveRetention, type LastRequest } from "./last-request.ts";
+import { clearLastRequest, credentialFingerprint, monotonicNow, resolveRetention, type LastRequest } from "./last-request.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 
 /** The summarizer's system prompt — server-owned operational framing,
@@ -208,10 +209,11 @@ export interface CompactionDeps {
 	/** Injectable prefix summarizer (tests); default = one request through
 	 *  `engine.streamFn`. */
 	summarizePrefix?: PrefixSummarizer;
-	/** Summarise only when the prefix summary request can be built (idle
-	 *  compaction), whatever `prefixSummary` says. Once that request is
-	 *  sent, the text fallback still applies to an unusable reply, but not
-	 *  to a request its deadline aborted. */
+	/** Summarise only on the prefix summary request (idle compaction),
+	 *  whatever `prefixSummary` says. Nothing is sent when the request
+	 *  cannot be built, and the text summary call is never sent: an
+	 *  unusable, failed, timed-out or aborted prefix reply ends the
+	 *  compaction without a marker. */
 	requirePrefix?: boolean;
 }
 
@@ -334,6 +336,7 @@ function prefixSummaryRequest(
 	instruction: string,
 	now: number,
 	signal: AbortSignal,
+	credential: string | undefined,
 ): { request: PrefixSummaryRequest; capturedPromptTokens: number } | null {
 	// 1. A published capture from the session's current model.
 	const captured = deps.lastRequest?.();
@@ -377,6 +380,10 @@ function prefixSummaryRequest(
 	if (suffix.reduce((count, message) => count + suffixBlocks(message), 1) > PREFIX_SUFFIX_BLOCK_LIMIT) return null;
 	// 10. The suffix does not add the request's first image block.
 	if (!hasImage(sent) && hasImage(suffix)) return null;
+	// 11. The credential Pi resolves now is the one the captured request used.
+	// The caller computed it before reading the capture, and clears a capture
+	// that fails this condition.
+	if (credential === undefined || credential !== captured.credential) return null;
 
 	const instructionMessage: Message = { role: "user", content: [{ type: "text", text: instruction }], timestamp: Date.now() };
 	return {
@@ -511,6 +518,11 @@ export function projectedContextTokens(messages: readonly LhMessage[], systemPro
  *  inserts the marker after the summarized messages, records usage,
  *  notifies. Never throws upward past the registry cleanup. */
 async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
+	// The fingerprint of the credential Pi resolves now, for the prefix
+	// path's credential condition. It is computed first, so no await
+	// separates the turn check below from starting the summary.
+	const tryPrefix = !!(deps.requirePrefix || deps.prefixSummary);
+	const credential = tryPrefix ? await credentialFingerprint(deps.engine.model.provider) : undefined;
 	// The actual start seam, shared by preflight, background, and manual
 	// callers. An earlier request check is insufficient: a competing answer
 	// may claim ownership while ensureCompacted awaits the structural gate.
@@ -577,10 +589,14 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	try {
 		let summary: string | null = null;
 		const now = (deps.now ?? monotonicNow)();
+		// A capture made under another credential, or with the credential now
+		// unknown, is never replayed: forget it.
+		const captured = tryPrefix ? deps.lastRequest?.() : undefined;
+		if (captured && (credential === undefined || credential !== captured.credential)) clearLastRequest(chatId, captured.generation);
 		// A size-triggered compaction tries the cached prefix only when the
 		// setting allows it; idle compaction always does.
-		const built = deps.requirePrefix || deps.prefixSummary
-			? prefixSummaryRequest(deps, messages, tokensBefore, buildPrefixCompactionInstruction({ planTreeText, kind: deps.kind }), now, deadline.signal)
+		const built = tryPrefix
+			? prefixSummaryRequest(deps, messages, tokensBefore, buildPrefixCompactionInstruction({ planTreeText, kind: deps.kind }), now, deadline.signal, credential)
 			: null;
 		// Nothing is summarised, so no running status is announced.
 		if (!built && deps.requirePrefix) return;
@@ -599,7 +615,13 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 			} finally {
 				clearTimeout(deadlineTimer);
 			}
-			if (reply) {
+			const served = reply?.responseModel;
+			if (reply && served !== undefined && served !== built.request.model.id) {
+				// Another model served the request: the reply is unusable, and its
+				// usage is that model's, recorded as an attempt of its own.
+				console.warn(`[chat ${chatId}] prefix compaction summary was served by ${served} instead of ${built.request.model.id}; the reply is not used`);
+				recordAttempt(deps, chatId, [reply.usage], `${built.request.model.provider}:${served}`);
+			} else if (reply) {
 				// A reply that reports any tokens is a billed step, whatever its
 				// stop reason.
 				if (reportsTokens(reply.usage)) billed.push(reply.usage);
@@ -611,8 +633,10 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 				}
 				summary = prefixSummaryText(reply);
 			}
-			// Idle compaction sends nothing more after its deadline passed.
-			if (summary === null && deadline.signal.aborted && deps.requirePrefix) return;
+			// Idle compaction sends one request at most: without a usable
+			// prefix reply it ends here, and the finally block records any
+			// reported usage as an attempt.
+			if (summary === null && deps.requirePrefix) return;
 		}
 		if (summary === null) {
 			const summarize = deps.summarize ?? subagentSummarizer;
@@ -677,11 +701,12 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	}
 }
 
-/** Record the billed calls of a compaction that saved no marker as one
- * compaction-attempt entry keyed to the saved record's last assistant
- * message. Only calls that reported a token count above zero are steps;
+/** Record billed calls as one compaction-attempt entry keyed to the saved
+ * record's last assistant message, under `model` (default: the engine's).
+ * Used for a compaction that saved no marker, and for a prefix reply another
+ * model served. Only calls that reported a token count above zero are steps;
  * with none, nothing is recorded. */
-function recordAttempt(deps: CompactionDeps, chatId: string, billed: readonly Usage[]): void {
+function recordAttempt(deps: CompactionDeps, chatId: string, billed: readonly Usage[], model = deps.modelId): void {
 	const steps = billed.filter(reportsTokens);
 	if (!steps.length) return;
 	try {
@@ -692,7 +717,7 @@ function recordAttempt(deps: CompactionDeps, chatId: string, billed: readonly Us
 			kind: "compaction-attempt",
 			messageId: replied.id,
 			at: new Date().toISOString(),
-			model: deps.modelId,
+			model,
 			steps: steps.map(callUsage),
 		});
 		emit("record-changed", { chatId });

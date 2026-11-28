@@ -181,7 +181,7 @@ function finishChatRecordDeletion(chatId: string): number {
 		clearTurnFailure(chatId);
 		sideChats.stopAll(chatId); // a running side answer has nowhere left to land
 		clearLastRequest(chatId); // the captured conversation request has no chat to compact
-		cancelCacheIdle(chatId); // nor an idle cache timer or refresh to keep
+		void cancelCacheIdle(chatId); // nor an idle cache timer or refresh to keep
 	}
 	return jobsRemoved;
 }

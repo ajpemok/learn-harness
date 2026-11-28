@@ -60,7 +60,7 @@ import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight, type CompactionDeps } from "./compaction.ts";
 import { captureRequests, lastRequestOf } from "./last-request.ts";
-import { cancelCacheIdle, scheduleCacheIdle, type CacheIdleHost } from "./cache-idle.ts";
+import { awaitCacheRefresh, cancelCacheIdle, scheduleCacheIdle, type CacheIdleHost } from "./cache-idle.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
 import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
 import { emit } from "../core/events.ts";
@@ -437,9 +437,10 @@ export async function handleChatInput(
 	};
 	const sideBudgetError = () => new Error(SIDE_CONTEXT_BUDGET_ERROR);
 	const beforeCompaction = record.messages;
-	// The input is accepted: an idle cache timer or a refresh in flight must
-	// not overlap this turn or its compaction gate.
-	cancelCacheIdle(chatId);
+	// An idle cache refresh still in flight must settle before the compaction
+	// gate. The idle timer stays until the turn is admitted below, so an input
+	// rejected after the gate leaves the idle policy in place.
+	await awaitCacheRefresh(chatId);
 	await ensureCompacted(
 		{
 			chatStore: stores.chatStore,
@@ -677,6 +678,11 @@ export async function handleChatInput(
 	} catch (err) {
 		console.error(`[chat ${chatId}] input visibility bookkeeping failed:`, err);
 	}
+	// The turn is admitted and owns the chat, so the idle cache policy starts
+	// no new refresh. Clear its timer and wait until a refresh in flight has
+	// settled and recorded its usage: the turn's first request is sent only
+	// after that.
+	await cancelCacheIdle(chatId);
 
 	// MONEY CHANNEL (wave 4): one collector per request, fed by the agent's
 	// message_end events. Every model call's usage lands in the chat record's

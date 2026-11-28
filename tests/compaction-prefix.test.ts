@@ -38,13 +38,13 @@ import { Type } from "typebox";
 // Isolation before any store or runtime import.
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lh-compaction-prefix-"));
 const originalEnv = process.env, originalFetch = globalThis.fetch;
-process.env = { PATH: originalEnv.PATH, HOME: directory, NODE_ENV: "test", NODE_TEST_CONTEXT: originalEnv.NODE_TEST_CONTEXT, LH_DATA_DIR: directory, LH_AUTH_FILE: path.join(directory, "auth.json") };
+process.env = { PATH: originalEnv.PATH, HOME: directory, NODE_ENV: "test", NODE_TEST_CONTEXT: originalEnv.NODE_TEST_CONTEXT, LH_DATA_DIR: directory, LH_AUTH_FILE: path.join(directory, "auth.json"), ANTHROPIC_API_KEY: "fixture" };
 fs.writeFileSync(process.env.LH_AUTH_FILE!, "{}");
 globalThis.fetch = async () => { throw new Error("CLOSED: unexpected network request"); };
 const { chatStore } = await import("../src/store/chats.ts");
 const { ensureCompacted, kickCompaction, awaitCompaction, PREFIX_SUFFIX_BLOCK_LIMIT, PREFIX_SUMMARY_DEADLINE_MS, SummaryFailedError, subagentSummarizer } = await import("../src/server/compaction.ts");
 import type { CompactionDeps, PrefixSummaryRequest } from "../src/server/compaction.ts";
-const { cacheReplayRoute, captureRequests, lastRequestOf, clearLastRequest, refreshLastRequest } = await import("../src/server/last-request.ts");
+const { cacheReplayRoute, captureRequests, credentialFingerprint, lastRequestOf, clearLastRequest, refreshLastRequest } = await import("../src/server/last-request.ts");
 import type { EngineRequestState, LastRequest } from "../src/server/last-request.ts";
 const { deleteChatSession } = await import("../src/server/chats.ts");
 const { activeCompactionOf, buildPrefixCompactionInstruction, INTERRUPTED_TEXT, newCompactionMarker, newUserMessage, QUESTION_WAITING_TEXT, SUMMARY_HEADINGS, toLlmMessages } = await import("../src/core/index.ts");
@@ -80,6 +80,10 @@ const MODEL_ID = `${MODEL.provider}:${MODEL.id}`;
 const T0 = 1_000_000_000_000;
 const SHORT_MS = 300_000;
 const TOOLS = [{ name: "quiz", description: "Ask the learner a graded question.", parameters: Type.Object({}) }];
+// The fingerprint of the fixture Anthropic key Pi resolves from the
+// environment above.
+const CREDENTIAL = (await credentialFingerprint("anthropic"))!;
+assert.ok(CREDENTIAL, "Pi resolves the fixture key");
 
 const zeroUsage = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 const usage = (input: number, output: number, cacheRead = 0, cacheWrite = 0): Usage => ({ ...zeroUsage(), input, output, cacheRead, cacheWrite, totalTokens: input + output + cacheRead + cacheWrite });
@@ -111,8 +115,11 @@ function fixture(label: string, captureOverrides: Partial<LastRequest> = {}, sav
 		model: MODEL,
 		context: normalizeContext({ systemPrompt: "SYSTEM PROMPT", tools: TOOLS, messages: projection.slice(0, lastAssistant) }),
 		options: { sessionId: chat.id, maxTokens: 1_234, identity: { attribution: { name: "Fixture", url: "https://fixture.invalid" } } },
+		generation: 0,
 		dispatchedAt: T0,
+		requestSentAt: T0,
 		sentAt: T0,
+		credential: CREDENTIAL,
 		lifetimeMs: SHORT_MS,
 		expiresAt: T0 + SHORT_MS,
 		modelId: MODEL_ID,
@@ -228,26 +235,63 @@ describe("captureRequests", () => {
 		}
 	});
 
-	it("a refresh moves a published entry's send time and expiry forward by the same lifetime", async () => {
+	it("a refresh moves a published entry's last send time and expiry forward by the same lifetime, and keeps the request's send time", async () => {
 		const chatId = "capture-refresh";
-		refreshLastRequest(chatId, T0);
+		assert.equal(refreshLastRequest(chatId, 1, T0), false);
 		assert.equal(lastRequestOf(chatId), undefined, "no entry: no effect");
 		const { fn, streams } = handStream();
 		captureRequests(chatId, fn, () => ({ retention: undefined, level: "high" }))(MODEL, normalizeContext({ messages: [] }));
 		const pendingAt = performance.now() + 60_000;
-		refreshLastRequest(chatId, pendingAt);
+		const pendingGeneration = (globalThis as { __lhLastRequestGeneration?: number }).__lhLastRequestGeneration!;
+		assert.equal(refreshLastRequest(chatId, pendingGeneration, pendingAt), false);
 		streams[0]!.end(good());
 		await tick();
 		const published = lastRequestOf(chatId)!;
 		assert.notEqual(published.sentAt, pendingAt, "a pending entry is not moved");
+		assert.equal(published.requestSentAt, published.sentAt);
 		const later = published.sentAt + 200_000;
-		refreshLastRequest(chatId, later, T0);
+		assert.equal(refreshLastRequest(chatId, published.generation + 1, later, T0), false, "another generation is not moved");
+		assert.equal(lastRequestOf(chatId)!.sentAt, published.sentAt);
+		assert.equal(refreshLastRequest(chatId, published.generation, later, T0), true);
 		const moved = lastRequestOf(chatId, later)!;
 		assert.equal(moved.sentAt, later);
-		assert.equal(moved.dispatchedAt, T0, "the wall clock send time moves too");
+		assert.equal(moved.requestSentAt, published.requestSentAt, "the conversation request's send time stays");
+		assert.equal(moved.generation, published.generation);
+		assert.equal(moved.dispatchedAt, T0, "the wall clock send time moves");
 		assert.equal(moved.expiresAt, later + SHORT_MS);
 		assert.equal(moved.reply, published.reply);
 		assert.equal(moved.context, published.context);
+	});
+
+	it("each capture takes a higher generation, and a clear with another generation keeps the entry", async () => {
+		const chatId = "capture-generation";
+		await captureOne(chatId, good());
+		const first = lastRequestOf(chatId)!;
+		await captureOne(chatId, good());
+		const second = lastRequestOf(chatId)!;
+		assert.ok(second.generation > first.generation);
+		clearLastRequest(chatId, first.generation);
+		assert.ok(lastRequestOf(chatId), "an older generation does not clear the newer capture");
+		clearLastRequest(chatId, second.generation);
+		assert.equal(lastRequestOf(chatId), undefined);
+	});
+
+	it("stores the fingerprint of the credential Pi resolves, and publishes nothing when none resolves", async () => {
+		const chatId = "capture-credential";
+		await captureOne(chatId, good());
+		assert.equal(lastRequestOf(chatId)!.credential, CREDENTIAL);
+		assert.equal(CREDENTIAL.length, 64, "a SHA-256 hex digest");
+		assert.ok(!JSON.stringify(lastRequestOf(chatId)).includes("fixture\""), "the key itself is not kept");
+		try {
+			process.env.ANTHROPIC_API_KEY = "another";
+			assert.notEqual(await credentialFingerprint("anthropic"), CREDENTIAL);
+			delete process.env.ANTHROPIC_API_KEY;
+			assert.equal(await credentialFingerprint("anthropic"), undefined);
+			await captureOne(chatId, good());
+			assert.equal(lastRequestOf(chatId), undefined, "no credential: nothing published");
+		} finally {
+			process.env.ANTHROPIC_API_KEY = "fixture";
+		}
 	});
 
 	it("a pending request is not readable; a finished reply with cache tokens publishes it", async () => {
@@ -1000,6 +1044,140 @@ describe("the prefix summary deadline", () => {
 	});
 });
 
+// ── idle compaction sends one request at most ───────────────────────────────
+
+describe("requirePrefix sends one request at most", () => {
+	for (const [label, prefixReply, steps] of [
+		["an unusable reply", () => withUsage(fauxAssistantMessage("Let's keep going!"), usage(10, 20, 50_000)), [[10, 20, 50_000]]],
+		["an error reply with usage", () => withUsage(fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded" }), usage(10, 0, 50_000)), [[10, 0, 50_000]]],
+		["an output-limit stop", () => withUsage(fauxAssistantMessage([fauxText(SUMMARY)], { stopReason: "length" }), usage(10, 4_096, 50_000)), [[10, 4_096, 50_000]]],
+		["an error reply without usage", () => withUsage(fauxAssistantMessage("", { stopReason: "error" }), zeroUsage()), []],
+	] as const) {
+		it(`${label} sends no text call and records an attempt when tokens were reported`, async () => {
+			const f = fixture(`require prefix ${label}`);
+			const { deps, calls } = depsFor(f.chatId, f.captured, { requirePrefix: true, prefixSummary: false }, prefixReply);
+			await ensureCompacted(deps, f.chatId);
+			assert.equal(calls.prefix.length, 1);
+			assert.equal(calls.text.length, 0);
+			const record = chatStore.getChat(f.chatId)!;
+			assert.equal(activeCompactionOf(record.messages), null);
+			assert.deepEqual(record.turns?.map((turn) => turn.kind) ?? [], steps.length ? ["compaction-attempt"] : []);
+			if (steps.length) assert.deepEqual(stepsOf(f.chatId), steps);
+		});
+	}
+
+	it("a thrown request sends no text call and records nothing", async () => {
+		const f = fixture("require prefix thrown");
+		const { deps, calls } = depsFor(f.chatId, f.captured, { requirePrefix: true, summarizePrefix: async () => { throw new Error("offline fixture"); } });
+		await ensureCompacted(deps, f.chatId);
+		assert.equal(calls.text.length, 0);
+		assert.equal(chatStore.getChat(f.chatId)!.turns?.length ?? 0, 0);
+	});
+
+	it("session deletion during the prefix call sends nothing further", async () => {
+		const f = fixture("require prefix deleted");
+		let release: () => void = () => {};
+		const { deps, calls } = depsFor(f.chatId, f.captured, {
+			requirePrefix: true,
+			summarizePrefix: async (request) => {
+				calls.prefix.push(request);
+				await new Promise<void>((resolve) => { release = resolve; });
+				return withUsage(fauxAssistantMessage("Let's keep going!"), usage(10, 20, 50_000));
+			},
+		});
+		const running = ensureCompacted(deps, f.chatId);
+		await tick();
+		assert.equal(calls.prefix.length, 1);
+		assert.equal((await deleteChatSession(f.chatId, "preserve-graph")).ok, true);
+		release();
+		await running;
+		assert.equal(calls.text.length, 0);
+		assert.equal(chatStore.getChat(f.chatId) ?? null, null);
+	});
+});
+
+// ── the credential ──────────────────────────────────────────────────────────
+
+describe("the credential the capture was made under", () => {
+	/** A chat whose last request went through the real capture. */
+	async function live(label: string) {
+		const f = fixture(label, {}, [big("u1"), assistant("a1"), big("u2"), assistant("a2"), big("u3"), assistant("final reply", { usage: CACHED() })]);
+		await captureOne(f.chatId, f.captured.reply, { retention: undefined, level: "high" }, MODEL, f.captured.context);
+		assert.equal(lastRequestOf(f.chatId)?.credential, CREDENTIAL);
+		return f;
+	}
+
+	for (const [label, change] of [
+		["a replaced key", () => { process.env.ANTHROPIC_API_KEY = "replaced"; }],
+		["a removed key", () => { delete process.env.ANTHROPIC_API_KEY; }],
+		["a bearer token that now wins", () => { process.env.ANTHROPIC_AUTH_TOKEN = "token"; }],
+	] as const) {
+		it(`${label}: the prefix request is not sent and the capture is cleared`, async () => {
+			for (const requirePrefix of [false, true]) {
+				const f = await live(`credential ${label} ${requirePrefix}`);
+				const { deps, calls } = depsFor(f.chatId, undefined, { lastRequest: () => lastRequestOf(f.chatId), now: undefined, requirePrefix });
+				try {
+					change();
+					await ensureCompacted(deps, f.chatId);
+				} finally {
+					process.env.ANTHROPIC_API_KEY = "fixture";
+					delete process.env.ANTHROPIC_AUTH_TOKEN;
+				}
+				assert.equal(calls.prefix.length, 0, `${requirePrefix}: no prefix request`);
+				assert.equal(calls.text.length, requirePrefix ? 0 : 1, `${requirePrefix}: the size-triggered compaction keeps its text call`);
+				assert.equal(lastRequestOf(f.chatId), undefined, `${requirePrefix}: the capture is cleared`);
+			}
+		});
+	}
+
+	it("the same credential keeps the prefix path", async () => {
+		const f = await live("credential unchanged");
+		const { deps, calls } = depsFor(f.chatId, undefined, { lastRequest: () => lastRequestOf(f.chatId), now: undefined });
+		await ensureCompacted(deps, f.chatId);
+		assert.equal(calls.prefix.length, 1);
+	});
+});
+
+// ── a reply another model served ────────────────────────────────────────────
+
+describe("a prefix reply another model served", () => {
+	const served = () => ({ ...withUsage(fauxAssistantMessage([fauxText(SUMMARY)]), usage(10, 200, 50_000)), responseModel: "fallback-model" });
+
+	it("is unusable: the size-triggered compaction falls back to the text call, and the reply's usage is an attempt of the serving model", async (t) => {
+		const warn = t.mock.method(console, "warn", () => undefined);
+		const f = fixture("served size");
+		const { deps, calls } = depsFor(f.chatId, f.captured, {}, served);
+		await ensureCompacted(deps, f.chatId);
+		assert.equal(calls.prefix.length, 1);
+		assert.equal(calls.text.length, 1);
+		assert.ok(summaryOf(f.chatId).endsWith("TEXT SUMMARY"));
+		const turns = chatStore.getChat(f.chatId)!.turns!;
+		assert.deepEqual(turns.map((turn) => [turn.kind, turn.model]), [["compaction-attempt", "anthropic:fallback-model"], [undefined, MODEL_ID]]);
+		assert.deepEqual(turns[0]!.steps.map((step) => step.outputTokens), [200]);
+		assert.deepEqual(turns[1]!.steps.map((step) => step.outputTokens), [100], "the marker's entry holds the text call only");
+		assert.ok(warn.mock.calls.some((call) => String(call.arguments[0]).includes("served by fallback-model")));
+	});
+
+	it("ends idle compaction with the attempt recorded", async (t) => {
+		t.mock.method(console, "warn", () => undefined);
+		const f = fixture("served idle");
+		const { deps, calls } = depsFor(f.chatId, f.captured, { requirePrefix: true }, served);
+		await ensureCompacted(deps, f.chatId);
+		assert.equal(calls.text.length, 0);
+		const record = chatStore.getChat(f.chatId)!;
+		assert.equal(activeCompactionOf(record.messages), null);
+		assert.deepEqual(record.turns!.map((turn) => [turn.kind, turn.model]), [["compaction-attempt", "anthropic:fallback-model"]]);
+	});
+
+	it("the same model id in responseModel is the requested model", async () => {
+		const f = fixture("served same");
+		const { deps, calls } = depsFor(f.chatId, f.captured, {}, () => ({ ...withUsage(fauxAssistantMessage([fauxText(SUMMARY)]), usage(10, 200, 50_000)), responseModel: MODEL.id }));
+		await ensureCompacted(deps, f.chatId);
+		assert.equal(calls.text.length, 0);
+		assert.ok(summaryOf(f.chatId).endsWith(SUMMARY));
+	});
+});
+
 // ── usage on every text summary exit ────────────────────────────────────────
 
 describe("text summary usage", () => {
@@ -1291,7 +1469,7 @@ describe("the Anthropic Messages payload of a captured request and its prefix re
 		const options: SimpleStreamOptions = { sessionId: chat.id, identity: { attribution: { name: "Fixture", url: "https://fixture.invalid" } } };
 		await engineStream(model, context, options).result();
 		const captured: LastRequest = {
-			model, context, options, dispatchedAt: T0, sentAt: T0, lifetimeMs: SHORT_MS, expiresAt: T0 + SHORT_MS, modelId: `${model.provider}:${model.id}`,
+			model, context, options, generation: 0, dispatchedAt: T0, requestSentAt: T0, sentAt: T0, credential: CREDENTIAL, lifetimeMs: SHORT_MS, expiresAt: T0 + SHORT_MS, modelId: `${model.provider}:${model.id}`,
 			retention: "short", level, reply: projection[7] as AssistantMessage,
 		};
 		const { deps } = depsFor(chat.id, captured, {
@@ -1349,7 +1527,8 @@ describe("cache retention on each path's wire", () => {
 			const textSummaryEngine = piEngineForSpec(spec, true, undefined, () => "none");
 			for (const warm of [true, false]) {
 				const f = fixture(`wire ${warm}`);
-				const captured = { ...f.captured, model: engine.model, modelId: `${id}:${MODEL.id}`, retention: "long" as const, level: engine.level, expiresAt: T0 + 3_600_000 };
+				const credential = (await credentialFingerprint(id))!;
+				const captured = { ...f.captured, model: engine.model, modelId: `${id}:${MODEL.id}`, retention: "long" as const, level: engine.level, expiresAt: T0 + 3_600_000, credential };
 				// No injected summarizers: the production paths run. The settle
 				// kick does not skip them under NODE_ENV=test.
 				kickCompaction(() => ({
