@@ -9,6 +9,8 @@ import { isTurnRunning } from "./turn-liveness.ts";
 import { clearTurnFailure } from "./turn-runs.ts";
 import { discardChatDeliveries } from "./jobs.ts";
 import { sideChats } from "./side-chat.ts";
+import { clearLastRequest } from "./last-request.ts";
+import { cancelCacheIdle } from "./cache-idle.ts";
 
 /**
  * Server-side chat entries for the transport layer (app/api/chats*,
@@ -178,6 +180,8 @@ function finishChatRecordDeletion(chatId: string): number {
 		discardChatDeliveries(chatId);
 		clearTurnFailure(chatId);
 		sideChats.stopAll(chatId); // a running side answer has nowhere left to land
+		clearLastRequest(chatId); // the captured conversation request has no chat to compact
+		void cancelCacheIdle(chatId); // nor an idle cache timer or refresh to keep
 	}
 	return jobsRemoved;
 }

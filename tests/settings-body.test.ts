@@ -14,6 +14,7 @@ import {
 	parseModelsSettingsBody,
 	parseAppearanceSettingsBody,
 	parseGeneralSettingsBody,
+	parseCacheWarmingSettingsBody,
 	parseCompactionSettingsBody,
 	parseGraphSettingsBody,
 	SETTINGS_SECTIONS,
@@ -285,6 +286,76 @@ describe("parseCompactionSettingsBody (owner round 14)", () => {
 	});
 });
 
+describe("idle compaction in parseCompactionSettingsBody", () => {
+	it("parses the switch and the threshold, flooring the threshold to an integer", () => {
+		const r = parseCompactionSettingsBody({ idleCompaction: true, idleThresholdTokens: 90_000.7 });
+		assert.ok(r.ok);
+		assert.deepEqual(r.settings, { idleCompaction: true, idleThresholdTokens: 90_000 });
+	});
+	it("rejects a non-boolean switch, a non-number threshold and a threshold below the floor", () => {
+		for (const idleCompaction of ["true", 1, null]) {
+			const r = parseCompactionSettingsBody({ idleCompaction });
+			assert.ok(!r.ok);
+			assert.match(r.error, /idleCompaction must be true or false/);
+		}
+		const text = parseCompactionSettingsBody({ idleThresholdTokens: "big" });
+		assert.ok(!text.ok);
+		assert.match(text.error, /idleThresholdTokens must be a number/);
+		const low = parseCompactionSettingsBody({ idleThresholdTokens: 31_999.9 });
+		assert.ok(!low.ok);
+		assert.match(low.error, /idleThresholdTokens must be at least 32000/);
+	});
+});
+
+describe("prefixSummary in parseCompactionSettingsBody", () => {
+	it("parses the switch and rejects a non-boolean", () => {
+		for (const prefixSummary of [true, false]) {
+			const r = parseCompactionSettingsBody({ prefixSummary });
+			assert.ok(r.ok);
+			assert.deepEqual(r.settings, { prefixSummary });
+		}
+		for (const prefixSummary of ["true", 1, null]) {
+			const r = parseCompactionSettingsBody({ prefixSummary });
+			assert.ok(!r.ok);
+			assert.match(r.error, /prefixSummary must be true or false/);
+		}
+	});
+});
+
+describe("parseCacheWarmingSettingsBody", () => {
+	it("parses the switch and the window, rounding the window to whole minutes; absent = the empty section", () => {
+		const r = parseCacheWarmingSettingsBody({ enabled: true, windowMinutes: 44.6 });
+		assert.ok(r.ok);
+		assert.deepEqual(r.settings, { enabled: true, windowMinutes: 45 });
+		for (const [windowMinutes, stored] of [[5, 5], [4.5, 5], [120, 120], [120.4, 120]]) {
+			const edge = parseCacheWarmingSettingsBody({ windowMinutes });
+			assert.ok(edge.ok);
+			assert.equal(edge.settings.windowMinutes, stored);
+		}
+		const none = parseCacheWarmingSettingsBody({});
+		assert.ok(none.ok);
+		assert.deepEqual(none.settings, {});
+	});
+	it("rejects a non-boolean switch, a non-number window and a window outside 5 to 120 minutes", () => {
+		for (const enabled of ["true", 0, null]) {
+			const r = parseCacheWarmingSettingsBody({ enabled });
+			assert.ok(!r.ok);
+			assert.match(r.error, /enabled must be true or false/);
+		}
+		for (const windowMinutes of ["30", Number.NaN, Number.POSITIVE_INFINITY]) {
+			const r = parseCacheWarmingSettingsBody({ windowMinutes });
+			assert.ok(!r.ok);
+			assert.match(r.error, /windowMinutes must be a number/);
+		}
+		for (const windowMinutes of [4.4, 0, -5, 120.5, 500]) {
+			const r = parseCacheWarmingSettingsBody({ windowMinutes });
+			assert.ok(!r.ok, String(windowMinutes));
+			assert.match(r.error, /windowMinutes must be between 5 and 120/);
+		}
+		assert.ok(!parseCacheWarmingSettingsBody([]).ok);
+	});
+});
+
 describe("SETTINGS_SECTIONS (the route's section map)", () => {
 	it("maps exactly the eight record sections", () => {
 		// compaction joined (owner round 14): its own section PUT — the
@@ -293,7 +364,7 @@ describe("SETTINGS_SECTIONS (the route's section map)", () => {
 		// connected through POST /api/custom-provider.
 		assert.deepEqual(
 			Object.keys(SETTINGS_SECTIONS),
-			["general", "chat", "agent", "appearance", "graph", "compaction", "models", "dictation", "claudeCode"],
+			["general", "chat", "agent", "appearance", "graph", "compaction", "cacheWarming", "models", "dictation", "claudeCode"],
 		);
 	});
 });

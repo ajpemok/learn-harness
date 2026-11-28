@@ -45,7 +45,7 @@ test("unknown model, absent or invalid required usage is null, never fake zero",
 
 test("turn/session costs sum calls and count unpriced separately", () => {
 	const turn: TurnUsage = { id: "t1", messageId: "m1", at: "x", model: "openrouter:z-ai/glm-5.3-flash", steps: [call({ inputTokens: 10_000, outputTokens: 2_000 }), call({ inputTokens: 12_000, outputTokens: 1_000 })] };
-	const totals = sessionCost({ turns: [turn, { ...turn, id: "t2", model: "not/a-model" }] });
+	const totals = sessionCost({ turns: [turn, { ...turn, id: "t2", model: "not/a-model" }], messages: [] });
 	assert.equal(totals.unpriced, 1);
 	assert.equal(totals.cost, turnCost(turn));
 	assert.equal(totals.turnCosts.t1, totals.cost);

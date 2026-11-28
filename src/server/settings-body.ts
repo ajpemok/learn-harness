@@ -19,6 +19,7 @@ import type {
 	AgentSettings,
 	AppearanceSettings,
 	BackgroundModelRole,
+	CacheWarmingSettings,
 	CompactionSettings,
 	CustomModelOverride,
 	GeneralSettings,
@@ -28,7 +29,7 @@ import type {
 	ModelSlot,
 	RoleModelOverride,
 } from "../core/settings.ts";
-import { BACKGROUND_MODEL_ROLES, CACHE_RETENTIONS, COMPACTION_THRESHOLD_FLOOR, CUSTOM_MODEL_PIN_FLOOR, EXTRACTION_CHUNK_TOKENS_FLOOR, isTranscriptMaxWidth, MODEL_SLOTS, TRANSCRIPT_WIDTH_MAX_REM, TRANSCRIPT_WIDTH_MIN_REM } from "../core/settings.ts";
+import { BACKGROUND_MODEL_ROLES, CACHE_RETENTIONS, CACHE_WARMING_WINDOW_MINUTES_MAX, CACHE_WARMING_WINDOW_MINUTES_MIN, COMPACTION_THRESHOLD_FLOOR, CUSTOM_MODEL_PIN_FLOOR, EXTRACTION_CHUNK_TOKENS_FLOOR, isTranscriptMaxWidth, MODEL_SLOTS, TRANSCRIPT_WIDTH_MAX_REM, TRANSCRIPT_WIDTH_MIN_REM } from "../core/settings.ts";
 import { WRITABLE_TOOL_KEYS } from "../core/pending.ts";
 import { isSearchEngineId, SEARCH_ENGINES } from "../core/search.ts";
 import { isDictationLanguage } from "../core/dictation.ts";
@@ -432,8 +433,12 @@ export function parseModelsSettingsBody(body: unknown): SettingsBodyResult<Model
  *  thresholdTokens must be a number at or above the floor (the floor is
  *  anti-churn: each compaction keeps a ~20k-token recent tail, so a
  *  smaller threshold would re-summarize the tail it just wrote). Absent =
- *  factory default 150k at resolution. Replace-whole, like every
- *  section. */
+ *  factory default 150k at resolution. prefixSummary (boolean, default
+ *  off) sends a size-triggered compaction's summary on the cached prefix.
+ *  idleCompaction (boolean, default
+ *  off) and idleThresholdTokens (same floor, default 80k) control
+ *  compaction of an idle session before its prompt cache expires.
+ *  Replace-whole, like every section. */
 export function parseCompactionSettingsBody(body: unknown): SettingsBodyResult<CompactionSettings> {
 	const raw = asRecord(body);
 	if (!raw) return { ok: false, error: "Invalid JSON body" };
@@ -443,6 +448,12 @@ export function parseCompactionSettingsBody(body: unknown): SettingsBodyResult<C
 			return { ok: false, error: "includeReasoning must be true or false" };
 		}
 		settings.includeReasoning = raw.includeReasoning;
+	}
+	if (raw.prefixSummary !== undefined) {
+		if (typeof raw.prefixSummary !== "boolean") {
+			return { ok: false, error: "prefixSummary must be true or false" };
+		}
+		settings.prefixSummary = raw.prefixSummary;
 	}
 	if (raw.thresholdTokens !== undefined) {
 		if (typeof raw.thresholdTokens !== "number" || !Number.isFinite(raw.thresholdTokens)) {
@@ -456,6 +467,48 @@ export function parseCompactionSettingsBody(body: unknown): SettingsBodyResult<C
 			};
 		}
 		settings.thresholdTokens = floored;
+	}
+	if (raw.idleCompaction !== undefined) {
+		if (typeof raw.idleCompaction !== "boolean") {
+			return { ok: false, error: "idleCompaction must be true or false" };
+		}
+		settings.idleCompaction = raw.idleCompaction;
+	}
+	if (raw.idleThresholdTokens !== undefined) {
+		if (typeof raw.idleThresholdTokens !== "number" || !Number.isFinite(raw.idleThresholdTokens)) {
+			return { ok: false, error: "idleThresholdTokens must be a number" };
+		}
+		const floored = Math.floor(raw.idleThresholdTokens);
+		if (floored < COMPACTION_THRESHOLD_FLOOR) {
+			return { ok: false, error: `idleThresholdTokens must be at least ${COMPACTION_THRESHOLD_FLOOR}` };
+		}
+		settings.idleThresholdTokens = floored;
+	}
+	return { ok: true, settings };
+}
+
+/** cacheWarming: idle prompt cache warming (boolean, default off) and the
+ *  window in whole minutes after the last real turn during which it runs.
+ *  Strict write side: a present windowMinutes rounds to a whole number and
+ *  must fall within the bounds; the read side clamps instead. Absent =
+ *  factory default 30 at resolution. Replace-whole, like every section. */
+export function parseCacheWarmingSettingsBody(body: unknown): SettingsBodyResult<CacheWarmingSettings> {
+	const raw = asRecord(body);
+	if (!raw) return { ok: false, error: "Invalid JSON body" };
+	const settings: CacheWarmingSettings = {};
+	if (raw.enabled !== undefined) {
+		if (typeof raw.enabled !== "boolean") return { ok: false, error: "enabled must be true or false" };
+		settings.enabled = raw.enabled;
+	}
+	if (raw.windowMinutes !== undefined) {
+		if (typeof raw.windowMinutes !== "number" || !Number.isFinite(raw.windowMinutes)) {
+			return { ok: false, error: "windowMinutes must be a number" };
+		}
+		const minutes = Math.round(raw.windowMinutes);
+		if (minutes < CACHE_WARMING_WINDOW_MINUTES_MIN || minutes > CACHE_WARMING_WINDOW_MINUTES_MAX) {
+			return { ok: false, error: `windowMinutes must be between ${CACHE_WARMING_WINDOW_MINUTES_MIN} and ${CACHE_WARMING_WINDOW_MINUTES_MAX}` };
+		}
+		settings.windowMinutes = minutes;
 	}
 	return { ok: true, settings };
 }
@@ -517,6 +570,7 @@ export const SETTINGS_SECTIONS = {
 	appearance: parseAppearanceSettingsBody,
 	graph: parseGraphSettingsBody,
 	compaction: parseCompactionSettingsBody,
+	cacheWarming: parseCacheWarmingSettingsBody,
 	models: parseModelsSettingsBody,
 	dictation: parseDictationSettingsBody,
 	claudeCode: parseClaudeCodeSettingsBody,

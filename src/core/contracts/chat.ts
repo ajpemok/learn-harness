@@ -192,6 +192,15 @@ export interface TurnUsage {
 	model: string;
 	/** One entry per agent step (model call) in this turn. */
 	steps: CallUsage[];
+	/** "cache-refresh": the entry records one cache refresh call, a replay of
+	 * the session's last request that only keeps the provider's prompt cache
+	 * alive. Its messageId is the assistant message whose request was
+	 * replayed.
+	 * "compaction-attempt": the entry records the billed calls of a
+	 * compaction that saved no marker. Its messageId is the saved record's
+	 * last assistant message.
+	 * Both count toward money totals only. Absent for every other entry. */
+	kind?: "cache-refresh" | "compaction-attempt";
 }
 
 // ─── Plan blocks (the plan lives in the chat) ────────────────────────────────
@@ -269,6 +278,12 @@ export const NEXT_PROBLEM_TEXT =
  *  distrusts the seam. */
 export const COMPACTED_HISTORY_HEADER =
 	"[SESSION HISTORY COMPACTED] The transcript before this point was summarized to fit the context window; the summary below replaces it. Everything after this message is the verbatim recent transcript.";
+
+/** The tool result text a compaction summary request on the cached prefix
+ *  sends for a question call that is still waiting for the learner. It
+ *  replaces the interrupted result toLlmMessages supplies for an
+ *  unanswered call, in that request only. */
+export const QUESTION_WAITING_TEXT = "This question is still waiting for the learner's answer.";
 
 
 export interface PlanBlockData {

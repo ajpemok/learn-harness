@@ -169,6 +169,71 @@ describe("AgentSection (thin SSR)", () => {
 				"the opt-in sits below the threshold within Context");
 		}
 	});
+	it("the idle cache rows follow the reasoning row in order, with their labels, test ids, hints and disabled states", () => {
+		const render = (cacheWarming?: { enabled?: boolean; windowMinutes?: number }, compaction?: { idleCompaction?: boolean; idleThresholdTokens?: number }) => {
+			const html = renderToStaticMarkup(<AgentSection
+				agent={undefined} models={undefined} graph={undefined} compaction={compaction} cacheWarming={cacheWarming}
+				onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} onCacheWarmingChange={() => true}
+			/>);
+			return html.split('data-testid="group-context"')[1]?.split('data-testid="group-prompts"')[0] ?? "";
+		};
+		const labels = ["Keep Prompt Cache Warm While Idle", "Keep Warm for (Minutes)", "Compact Before Cache Expires", "Idle Compaction Threshold"];
+		const controls = ["toggle-cache-warming", "input-cache-warming-window", "toggle-idle-compaction", "input-idle-compaction-threshold"];
+		const off = render();
+		const positions = ['data-testid="compaction-row-reasoning"', ...controls.map((id) => `data-testid="${id}"`)].map((marker) => off.indexOf(marker));
+		assert.ok(positions.every((at) => at >= 0), "every row is in the Context group");
+		assert.deepEqual([...positions].sort((a, b) => a - b), positions, "below the reasoning row, in order");
+		const labelPositions = labels.map((label) => off.indexOf(`>${label}</span>`));
+		assert.ok(labelPositions.every((at) => at >= 0), "every label, exactly as written");
+		assert.deepEqual([...labelPositions].sort((a, b) => a - b), labelPositions);
+		for (const [i, control] of controls.entries()) assert.ok(off.indexOf(`>${labels[i]}</span>`) < off.indexOf(`data-testid="${control}"`), `${control} sits in its labelled row`);
+
+		// Defaults: both switches off, and each number input disabled with the
+		// resolved value as placeholder and hint.
+		for (const id of ["toggle-cache-warming", "toggle-idle-compaction"]) assert.ok(tagOf(off, id).includes('aria-checked="false"'), id);
+		assert.ok(tagOf(off, "toggle-cache-warming").includes('aria-label="Keep Prompt Cache Warm While Idle"'));
+		assert.ok(tagOf(off, "toggle-idle-compaction").includes('aria-label="Compact Before Cache Expires"'));
+		const window = tagOf(off, "input-cache-warming-window");
+		for (const attribute of ['type="number"', 'placeholder="30"', 'value=""', "disabled"]) assert.ok(window.includes(attribute), attribute);
+		const threshold = tagOf(off, "input-idle-compaction-threshold");
+		for (const attribute of ['type="number"', 'placeholder="80000"', 'value=""', "disabled"]) assert.ok(threshold.includes(attribute), attribute);
+		assert.ok(off.includes(">30 min</span>"));
+		assert.ok(off.includes(">80000 tok</span>"));
+
+		// Switched on with saved values: enabled inputs showing them.
+		const on = render({ enabled: true, windowMinutes: 45 }, { idleCompaction: true, idleThresholdTokens: 60_000 });
+		for (const id of ["toggle-cache-warming", "toggle-idle-compaction"]) assert.ok(tagOf(on, id).includes('aria-checked="true"'), id);
+		assert.ok(!tagOf(on, "input-cache-warming-window").includes("disabled"));
+		assert.ok(tagOf(on, "input-cache-warming-window").includes('value="45"'));
+		assert.ok(!tagOf(on, "input-idle-compaction-threshold").includes("disabled"));
+		assert.ok(tagOf(on, "input-idle-compaction-threshold").includes('value="60000"'));
+		assert.ok(on.includes(">45 min</span>"));
+		assert.ok(on.includes(">60000 tok</span>"));
+
+		// Each input follows its own switch.
+		const mixed = render({ enabled: true }, { idleCompaction: false });
+		assert.ok(!tagOf(mixed, "input-cache-warming-window").includes("disabled"));
+		assert.ok(tagOf(mixed, "input-idle-compaction-threshold").includes("disabled"));
+	});
+	it("the prefix summary toggle sits below the reasoning row and above the warming toggle, off by default", () => {
+		const render = (compaction?: { prefixSummary?: boolean }) => {
+			const html = renderToStaticMarkup(<AgentSection
+				agent={undefined} models={undefined} graph={undefined} compaction={compaction} cacheWarming={undefined}
+				onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} onCacheWarmingChange={() => true}
+			/>);
+			return html.split('data-testid="group-context"')[1]?.split('data-testid="group-prompts"')[0] ?? "";
+		};
+		const label = "Reuse Prompt Cache for Compaction Summaries";
+		const off = render();
+		const reasoning = off.indexOf('data-testid="compaction-row-reasoning"');
+		const row = off.indexOf(`>${label}</span>`);
+		const toggle = off.indexOf('data-testid="toggle-prefix-summary"');
+		const warming = off.indexOf(">Keep Prompt Cache Warm While Idle</span>");
+		assert.ok(reasoning >= 0 && row > reasoning && toggle > row && warming > toggle, "below the reasoning row, above the warming row");
+		assert.ok(tagOf(off, "toggle-prefix-summary").includes('aria-checked="false"'));
+		assert.ok(tagOf(off, "toggle-prefix-summary").includes(`aria-label="${label}"`));
+		assert.ok(tagOf(render({ prefixSummary: true }), "toggle-prefix-summary").includes('aria-checked="true"'));
+	});
 	it("Models exposes worker concurrency with exact help text and an unset default of 8", () => {
 		const render = (agent: { workerRequestConcurrency?: number } | undefined) => renderToStaticMarkup(
 			<AgentSection agent={agent} models={undefined} graph={undefined} compaction={undefined} onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} />,

@@ -24,6 +24,7 @@ const { handleChatInput } = await import("../src/server/chat-handler.ts");
 const { chatStore } = await import("../src/store/chats.ts");
 const { createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
 const { runningTurn } = await import("../src/server/turn-runs.ts");
+const { lastRequestOf } = await import("../src/server/last-request.ts");
 after(() => { process.env = originalEnv; globalThis.fetch = originalFetch; fs.rmSync(directory, { recursive: true, force: true }); });
 const model = { provider: "anthropic", id: "claude-sonnet-4-6" };
 const context = normalizeContext({ systemPrompt: "Stable instructions", messages: [{ role: "user", content: "offline", timestamp: 1 }] });
@@ -115,9 +116,12 @@ test("explicit native preferences win over environment; resetting to default res
 });
 
 test("real conversation wiring inherits live Strong retention without changing the chat's own model", async () => {
-	const id = "cache-chat-fixture";
+	// The capture keeps only the direct Anthropic route, so the fixture
+	// stands in for the built-in Anthropic provider until the test ends.
+	const id = "anthropic";
+	const builtin = piModels().getProvider(id)!;
 	const faux = createFauxCore({});
-	const entry = { ...faux.getModel(), provider: id, id: "chat-model" };
+	const entry = { ...faux.getModel(), provider: id, api: "anthropic-messages", id: "chat-model", promptCache: { short: 300, long: 3_600 } };
 	const seen: Array<{ model: string; options: SimpleStreamOptions }> = [];
 	const stream: StreamFunction = (m, c, options) => {
 		seen.push({ model: m.id, options: options ?? {} });
@@ -144,7 +148,18 @@ test("real conversation wiring inherits live Strong retention without changing t
 	if (handle) await new Response(handle.subscribe()).text();
 	assert.deepEqual(seen.map((call) => [call.model, call.options.cacheRetention]), [["chat-model", "long"], ["chat-model", "short"]]);
 	assert.deepEqual(chatStore.getChat(chat.id)?.settings?.model, { provider: id, id: "chat-model" });
-	piModels().deleteProvider(id);
+	// The teaching agent's requests are captured outside the engine: the
+	// capture is the second request, before retention and writing context,
+	// and records the retention the engine applied to it.
+	const captured = lastRequestOf(chat.id)!;
+	assert.equal(captured.modelId, `${id}:chat-model`);
+	assert.equal(captured.retention, "short");
+	assert.equal(captured.context.messages.at(-1)?.role, "toolResult");
+	assert.ok(captured.options && !Object.hasOwn(captured.options, "cacheRetention"));
+	const system = captured.context.messages[0] as { role: string; sections?: Record<string, string> };
+	assert.equal(system.role, "system");
+	assert.equal(system.sections?.learnHarnessWriting, undefined);
+	piModels().setProvider(builtin);
 });
 
 test("slot source passes native values unchanged; freshness and in-flight snapshot apply to built-in AND custom dispatch", async () => {

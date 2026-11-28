@@ -42,8 +42,53 @@ export function callCost(call: Partial<CallUsage>, modelId: string): number | nu
 export function turnCost(turn: TurnUsage): number | null {
 	return foldTurnCost(turn, callCost);
 }
-export function sessionCost(record: Pick<ChatRecord, "turns">) {
-	return foldSessionCost(record, callCost);
+/** Subscription and CLI routes mapped to the API provider that sells the
+ * same model ids. GitHub Copilot and custom providers have no mapping. */
+const API_RATE_PROVIDERS = new Map([
+	["chatgpt", "openai"],
+	[CLAUDE_CODE_PROVIDER, "anthropic"],
+	["xai-subscription", "xai"],
+]);
+
+/** The newest model id in `ids` for a family name such as "opus". Only ids
+ * shaped `claude-<family>-<major>` or `claude-<family>-<major>-<minor>` with
+ * a one- or two-digit minor count, so dated ids are skipped. A missing minor
+ * reads as 0. The highest (major, minor) pair wins. Undefined when no id
+ * matches. */
+export function newestFamilyModel(family: string, ids: readonly string[]): string | undefined {
+	// A family is one lowercase word. "sonnet-4" would otherwise match
+	// claude-sonnet-4-5 with 5 read as the major version.
+	if (!/^[a-z]+$/.test(family)) return undefined;
+	const pattern = new RegExp(`^claude-${family}-(\\d+)(?:-(\\d{1,2}))?$`);
+	let best: { id: string; major: number; minor: number } | undefined;
+	for (const id of ids) {
+		const match = pattern.exec(id);
+		if (!match) continue;
+		const major = Number(match[1]);
+		const minor = Number(match[2] ?? 0);
+		if (!best || major > best.major || (major === best.major && minor > best.minor)) best = { id, major, minor };
+	}
+	return best?.id;
+}
+
+/** Prices a subscription or CLI call at its API provider's rates. Only the
+ * cold-turn extra cost uses this; billing totals keep callCost. Claude Code
+ * saves short names such as "opus"; a name that is not an Anthropic
+ * catalogue id is priced at the newest Anthropic model of that family. */
+function apiRateCost(call: Partial<CallUsage>, modelId: string): number | null {
+	const colon = modelId.indexOf(":");
+	const route = modelId.slice(0, colon);
+	const provider = colon < 0 ? undefined : API_RATE_PROVIDERS.get(route);
+	if (!provider) return null;
+	let id: string | undefined = modelId.slice(colon + 1);
+	if (route === CLAUDE_CODE_PROVIDER && !piModels().getModel(provider, id)) {
+		id = newestFamilyModel(id, piModels().getModels(provider).map((model) => model.id));
+	}
+	return id === undefined ? null : callCost(call, `${provider}:${id}`);
+}
+
+export function sessionCost(record: Pick<ChatRecord, "turns" | "messages">) {
+	return foldSessionCost(record, callCost, apiRateCost);
 }
 export function jobCost(job: Pick<JobRecord, "usage">): number | null {
 	const usage = job.usage;

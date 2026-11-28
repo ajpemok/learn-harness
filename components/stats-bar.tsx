@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
-import { CLAUDE_CODE_PROVIDER, sessionCacheHitRate, subscriptionLabels, subscriptionLabel, type cliContextWindowOf, type SessionPricing, type TurnUsage } from "@/src/core";
+import { CLAUDE_CODE_PROVIDER, isMoneyOnlyEntry, sessionCacheHitRate, subscriptionLabels, subscriptionLabel, type cliContextWindowOf, type SessionPricing, type TurnUsage } from "@/src/core";
 import { formatTokens, formatUsd, planCostLabel, prettyModel } from "@/components/usage-format";
 import { ModelControl, catalogLimits, useModelCatalog } from "@/components/model-picker";
 import { usePopoverDismiss } from "@/components/popover-dismiss";
@@ -88,13 +88,18 @@ export function StatsBar({
 	const limit = contextLimitForModel(selectedModel, limits, cliContextWindow);
 	const contextLabel = formatContextMeasurement(contextTokens, limit);
 	const cacheHitRate = useMemo(() => sessionCacheHitRate({ turns }), [turns]);
-	const { cost = 0, unpriced = turns.length, subscription = 0 } = pricing ?? {};
-	// Honest cost: show dollars only when at least one turn priced;
-	// otherwise "—" (never a fake $0.0000).
-	const pricedCount = turns.length - unpriced - subscription;
-	const providers = pricing?.subscriptionProviders ?? subscriptionLabels(turns.map((turn) => turn.model));
-	const cliBilled = turns.some((turn) => turn.model.startsWith(`${CLAUDE_CODE_PROVIDER}:`));
-	const costLabel = planCostLabel(pricedCount > 0 ? cost : null, cliBilled ? [...providers, "CLI"] : providers);
+	// Cache refresh and compaction attempt entries count toward money totals
+	// only; every count and list below covers real turns.
+	const realTurns = useMemo(() => turns.filter((turn) => !isMoneyOnlyEntry(turn)), [turns]);
+	const { cost = 0, unpriced = realTurns.length, subscription = 0 } = pricing ?? {};
+	// Honest cost: show dollars only when at least one real turn or one
+	// money-only entry priced; otherwise "—" (never a fake $0.0000).
+	const pricedCount = realTurns.length - unpriced - subscription;
+	const pricedMoneyOnly = turns.some((turn) => isMoneyOnlyEntry(turn) && (pricing?.turnCosts[turn.id] ?? null) !== null);
+	const providers = pricing?.subscriptionProviders ?? subscriptionLabels(realTurns.map((turn) => turn.model));
+	const cliBilled = realTurns.some((turn) => turn.model.startsWith(`${CLAUDE_CODE_PROVIDER}:`));
+	const cache = pricing?.cache;
+	const costLabel = planCostLabel(pricedCount > 0 || pricedMoneyOnly ? cost : null, cliBilled ? [...providers, "CLI"] : providers);
 
 	return (
 		<div
@@ -163,6 +168,24 @@ export function StatsBar({
 									<span className="tabular-nums text-card-foreground">{(cacheHitRate * 100).toFixed(1)}%</span>
 								</div>
 							)}
+							{cache && cache.eligibleTurns > 0 && (
+								<div data-testid="stats-cold-turns" className="flex justify-between gap-2">
+									<span>Cold cache turns</span>
+									<span className="tabular-nums text-card-foreground">{cache.coldTurns} of {cache.eligibleTurns}</span>
+								</div>
+							)}
+							{cache && cache.coldTurns > 0 && cache.extraCost !== null && (
+								<div data-testid="stats-cold-extra-cost" className="flex justify-between gap-2">
+									<span>Extra cost</span>
+									<span className="tabular-nums text-card-foreground">{formatUsd(cache.extraCost)}{cache.apiRateEstimate ? " at API rates" : ""}</span>
+								</div>
+							)}
+							{cache && cache.refreshes > 0 && (
+								<div data-testid="stats-cache-refreshes" className="flex justify-between gap-2">
+									<span>Cache refreshes</span>
+									<span className="tabular-nums text-card-foreground">{cache.refreshCost === null ? cache.refreshes : `${cache.refreshes} · ${formatUsd(cache.refreshCost)}`}</span>
+								</div>
+							)}
 							{providers.includes("ChatGPT") && <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer" className="underline underline-offset-2">Manage ChatGPT usage</a>}
 							{unpriced > 0 && (
 								<div className="flex justify-between gap-2">
@@ -171,13 +194,13 @@ export function StatsBar({
 								</div>
 							)}
 						</div>
-						{turns.length > 0 && (
+						{realTurns.length > 0 && (
 							<>
 								<div className="mb-1 mt-2.5 border-t pt-2 text-xs font-medium tracking-wide text-muted-foreground">
 									Turns
 								</div>
 								<ul className="flex max-h-56 flex-col gap-1 overflow-y-auto">
-									{turns.map((turn, i) => {
+									{realTurns.map((turn, i) => {
 										const c = pricing?.turnCosts[turn.id] ?? null;
 										return (
 											<li key={`${turn.messageId}-${i}`} className="flex items-center justify-between gap-2">

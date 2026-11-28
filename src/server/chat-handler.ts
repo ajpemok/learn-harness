@@ -58,7 +58,9 @@ import { persistTurn, triggerExtraction, TurnPersistenceError } from "./turn-ser
 import { hasProbeDone, hasUnresolvedQuestion, pendingPluginQuestionOf, pluginQuestionCallsOf, questionCallsOf } from "../core/native-messages.ts";
 import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { composeInstructions } from "../agent/teacher-agent.ts";
-import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight } from "./compaction.ts";
+import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight, type CompactionDeps } from "./compaction.ts";
+import { captureRequests, lastRequestOf } from "./last-request.ts";
+import { awaitCacheRefresh, cancelCacheIdle, holdCacheIdle, scheduleCacheIdle, type CacheIdleHost } from "./cache-idle.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
 import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
 import { emit } from "../core/events.ts";
@@ -174,6 +176,56 @@ function retentionForSlot(slot: ModelSlotName) {
 	return () => stores.settingsStore.readSettings()?.models?.[slot]?.cacheRetention;
 }
 
+/** The compaction dependencies of the settle kick, read fresh, or null when
+ *  the conversation no longer resolves, may not run in the background, or
+ *  its engine cannot be built. Idle compaction builds from the same. */
+function settleCompactionDeps(chatId: string): CompactionDeps | null {
+	const fresh = effectiveSettings();
+	const spec = resolveConversationSpec(stores.chatStore.getChat(chatId)?.settings, fresh.models.strong);
+	if (!spec || !connectionBackgroundAllowed(spec.provider)) return null;
+	let kickEngine: PiEngine;
+	let kickTextEngine: PiEngine;
+	try {
+		kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong"));
+		kickTextEngine = piEngineForSpec(spec, true, undefined, () => "none");
+	} catch { return null; }
+	const kickModelId = `${kickEngine.model.provider}:${kickEngine.model.id}`;
+	const freshRecord = stores.chatStore.getChat(chatId);
+	if (!freshRecord) return null;
+	return {
+		chatStore: stores.chatStore,
+		engine: kickEngine,
+		textSummaryEngine: kickTextEngine,
+		cacheRetention: retentionForSlot("strong"),
+		lastRequest: () => lastRequestOf(chatId),
+		canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
+		modelId: kickModelId,
+		kind: freshRecord.kind === "practice" ? "practice" : hasProbeDone(freshRecord.messages) ? "teach" : "probe",
+		includeReasoning: fresh.compaction.includeReasoning,
+		prefixSummary: fresh.compaction.prefixSummary,
+		thresholdTokens: effectiveThresholdTokens(
+			fresh.compaction?.thresholdTokens,
+			catalogContextLimits().get(kickModelId),
+		),
+		systemPromptTokens: Math.ceil(composeInstructions(freshRecord.kind === "practice" ? "practice" : "teacher").length / 4),
+	};
+}
+
+/** The idle cache policy's production host: the conversation resolved and
+ *  its engine built as the settle kick does, settings read fresh. */
+const cacheIdleHost: CacheIdleHost = {
+	chatStore: stores.chatStore,
+	conversationSpec: (chatId) => {
+		const record = stores.chatStore.getChat(chatId);
+		return record ? resolveConversationSpec(record.settings, effectiveSettings().models.strong) : null;
+	},
+	backgroundAllowed: connectionBackgroundAllowed,
+	engineFor: (spec) => piEngineForSpec(spec, true, undefined, retentionForSlot("strong")),
+	cacheRetention: retentionForSlot("strong"),
+	settings: effectiveSettings,
+	compactionDeps: settleCompactionDeps,
+};
+
 setJobRespawn((jobId) => void jobRunner.runJob(jobId));
 // The learner-filesystem policy (file-access wave): every tool registry is
 // built in this composition root, so the seam is installed here — the
@@ -216,6 +268,26 @@ export async function handleChatInput(
 	input: TurnInput,
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
+): Promise<Response> {
+	// The idle cache manager sends no refresh and starts no idle compaction
+	// for the chat while its input is admitted. `admitChatInput` releases the
+	// hold once the turn is admitted and the idle policy is cancelled; every
+	// other exit releases it here.
+	const releaseIdleHold = holdCacheIdle(chatId);
+	try {
+		return await admitChatInput(chatId, input, releaseIdleHold, buildAgent, sideContext);
+	} finally {
+		releaseIdleHold();
+	}
+}
+
+/** `handleChatInput` while the chat's idle cache manager is held. */
+async function admitChatInput(
+	chatId: string,
+	input: TurnInput,
+	releaseIdleHold: () => void,
+	buildAgent: ((opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent) | undefined,
+	sideContext: Pick<SideChatService, "snapshot">,
 ): Promise<Response> {
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
 	const initialRecord = stores.chatStore.getChat(chatId);
@@ -335,9 +407,11 @@ export async function handleChatInput(
 	};
 	let conversationEngine: PiEngine;
 	let compactionEngine: PiEngine;
+	let textSummaryEngine: PiEngine;
 	try {
 		conversationEngine = piEngineForSpec(conversation, () => callPurpose.background, lifecycle, retentionForSlot("strong"));
 		compactionEngine = piEngineForSpec(conversation, true, undefined, retentionForSlot("strong"));
+		textSummaryEngine = piEngineForSpec(conversation, true, undefined, () => "none");
 	}
 	catch { return Response.json({ error: conversation.provider === "chatgpt" ? chatGPTStreamError("model catalog") : isSubscriptionProvider(conversation.provider) ? nativeSubscriptionError(conversation.provider, "model catalog") : "The selected model is unavailable." }, { status: 503 }); }
 	const capturedPolicy = submissionImagePolicyKey(conversationEngine);
@@ -383,14 +457,24 @@ export async function handleChatInput(
 	};
 	const sideBudgetError = () => new Error(SIDE_CONTEXT_BUDGET_ERROR);
 	const beforeCompaction = record.messages;
+	// An idle cache refresh still in flight must settle before the compaction
+	// gate. The hold keeps a new refresh from starting meanwhile. The idle
+	// timer stays until the turn is admitted below, so an input rejected after
+	// the gate leaves the idle policy in place. The wait ends 5 seconds after
+	// an aborted refresh's abort even when it has not settled.
+	await awaitCacheRefresh(chatId);
 	await ensureCompacted(
 		{
 			chatStore: stores.chatStore,
 			engine: compactionEngine,
+			textSummaryEngine,
+			cacheRetention: retentionForSlot("strong"),
+			lastRequest: () => lastRequestOf(chatId),
 			canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(conversation.provider),
 			modelId: modelIdForCompaction,
 			kind: record.kind === "practice" ? "practice" : hasProbeDone(record.messages) ? "teach" : "probe",
 			includeReasoning: effective.compaction.includeReasoning,
+			prefixSummary: effective.compaction.prefixSummary,
 			thresholdTokens,
 			systemPromptTokens,
 			projectMessages: (current) => {
@@ -616,6 +700,13 @@ export async function handleChatInput(
 	} catch (err) {
 		console.error(`[chat ${chatId}] input visibility bookkeeping failed:`, err);
 	}
+	// The turn is admitted and owns the chat, so the idle cache policy starts
+	// no new refresh. Clear its timer and wait until a refresh in flight has
+	// settled and recorded its usage: the turn's first request is sent only
+	// after that. The wait ends 5 seconds after the abort even when the
+	// refresh has not settled. The turn now owns the chat, so the hold ends.
+	await cancelCacheIdle(chatId);
+	releaseIdleHold();
 
 	// MONEY CHANNEL (wave 4): one collector per request, fed by the agent's
 	// message_end events. Every model call's usage lands in the chat record's
@@ -644,8 +735,17 @@ export async function handleChatInput(
 	// BYOK (owner, 2026-09-22): the conversation chain was resolved by the
 	// turn gate above (chat.model override → strong slot → refused) — the
 	// engine build is pure from here; thinking levels clamp natively.
-	// (Built once above the compaction gate; reused verbatim.)
-	const engine = conversationEngine;
+	// (Built once above the compaction gate.) The agent's stream function also
+	// records each request it sends, so compaction can reuse the cached prefix.
+	// The capture sits outside the engine's own stream function, so a replay
+	// through an engine repeats the writing context, retention and reasoning
+	// steps. The capture reads the retention and thinking level the engine
+	// applies from the same sources the engine does.
+	const strongRetention = retentionForSlot("strong");
+	const engine: PiEngine = {
+		...conversationEngine,
+		streamFn: captureRequests(chatId, conversationEngine.streamFn, () => ({ retention: strongRetention(), level: conversationEngine.level })),
+	};
 	// Provider-qualified stamp (model slots wave): matches the price table's
 	// provider:id keys.
 	const modelId = `${engine.model.provider}:${engine.model.id}`;
@@ -923,29 +1023,10 @@ export async function handleChatInput(
 				// tests (the extraction precedent — scripted chats are
 				// fixtures; the service itself is pinned directly).
 				if (process.env.NODE_ENV !== "test" && !pendingSideBudgetError && (!requestCycle || requestCycle.dispatched))
-					kickCompaction(() => {
-						const fresh = effectiveSettings();
-						const spec = resolveConversationSpec(stores.chatStore.getChat(chatId)?.settings, fresh.models.strong);
-						if (!spec || !connectionBackgroundAllowed(spec.provider)) return null;
-						let kickEngine: PiEngine;
-						try { kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong")); } catch { return null; }
-						const kickModelId = `${kickEngine.model.provider}:${kickEngine.model.id}`;
-						const freshRecord = stores.chatStore.getChat(chatId);
-						if (!freshRecord) return null;
-						return {
-							chatStore: stores.chatStore,
-							engine: kickEngine,
-							canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
-							modelId: kickModelId,
-							kind: freshRecord.kind === "practice" ? "practice" : hasProbeDone(freshRecord.messages) ? "teach" : "probe",
-							includeReasoning: fresh.compaction.includeReasoning,
-							thresholdTokens: effectiveThresholdTokens(
-								fresh.compaction?.thresholdTokens,
-								catalogContextLimits().get(kickModelId),
-							),
-							systemPromptTokens: Math.ceil(composeInstructions(freshRecord.kind === "practice" ? "practice" : "teacher").length / 4),
-						};
-					}, chatId);
+					kickCompaction(() => settleCompactionDeps(chatId), chatId);
+				// THE IDLE CACHE POLICY (cache-idle.ts): time the warm-or-compact
+				// check for just before the captured request's cache entry expires.
+				scheduleCacheIdle(chatId, cacheIdleHost);
 			},
 		});
 		// The turn is now a live background object: register it so any view

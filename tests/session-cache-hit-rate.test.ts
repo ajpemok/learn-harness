@@ -55,3 +55,19 @@ test("missing required input, invalid counts and overflow never produce a displa
 	}
 	assert.equal(sessionCacheHitRate({ turns: [turn([step({ inputTokens: Number.MAX_VALUE, cacheReadTokens: Number.MAX_VALUE })])] }), null);
 });
+
+test("cache refresh entries are skipped", () => {
+	const refresh: TurnUsage = { ...turn([step({ inputTokens: 0, cacheReadTokens: 10_000 })]), kind: "cache-refresh" };
+	const real = turn([step({ inputTokens: 900, cacheReadTokens: 100 })]);
+	assert.equal(sessionCacheHitRate({ turns: [real, refresh] }), 0.1);
+	assert.equal(sessionCacheHitRate({ turns: [turn([step()]), refresh] }), null, "a refresh alone never shows a rate");
+	assert.equal(sessionCacheHitRate({ turns: [real, { ...refresh, steps: [step({ inputTokens: undefined })] }] }), 0.1,
+		"an invalid refresh entry does not hide the rate");
+});
+
+test("compaction attempt entries are skipped", () => {
+	const attempt: TurnUsage = { ...turn([step({ inputTokens: 0, cacheReadTokens: 10_000 })]), kind: "compaction-attempt" };
+	const real = turn([step({ inputTokens: 900, cacheReadTokens: 100 })]);
+	assert.equal(sessionCacheHitRate({ turns: [real, attempt] }), 0.1);
+	assert.equal(sessionCacheHitRate({ turns: [turn([step()]), attempt] }), null, "an attempt alone never shows a rate");
+});

@@ -27,6 +27,8 @@ Runtime credentials, learning data, private hostnames and deployment inventories
 | Headless Hosting | Standalone Linux image, persistent state/auth/sources separation, health route and remote ChatGPT callback completion | `Dockerfile`, `.dockerignore`, `docs/headless.md`, web-subscription modules and tests |
 | Study Files | Headless source-root confinement; retain upstream file/PDF/image handling within that boundary | `src/agent/tools/fs-shared.ts`, `tests/headless-sources.test.ts` |
 | Shutdown | Initialise cleanup before the model catalogue, plugins and requests; close notification streams and cancel web provider transports on signals; let Next drain and exit | `instrumentation.ts`, `src/server/shutdown.ts`, `scripts/smoke-shutdown-runtime.mjs` |
+| Shared Provider Service | One service container owns subscription credentials and the Claude Code sign-in for a primary and a secondary instance; the secondary refuses changes to keys, model choices, the Claude Code switch and custom endpoints; the service is bundled in its own build step and shipped in the image | `src/provider-service/`, `src/server/provider-service-client.ts`, `src/server/shared-providers.ts`, `src/core/provider-role.ts`, `src/agent/claude-code/remote.ts`, `scripts/build-provider-service.mjs`, `Dockerfile`, `docs/headless.md`, `tests/provider-service.test.ts` |
+| Caching and Compaction | Session Stats shows cold cache turns and their extra cost. Cache refresh and `compaction-attempt` entries count toward the session total only. The text compaction summary sends cache retention `none`. The `compaction.prefixSummary` setting (default off) lets size-triggered compaction reuse the cached prefix; idle compaction ignores it. The request capture keeps only the direct Anthropic Messages route, narrowed structured-clone options and replies with cache evidence. Each capture has a generation number, a SHA-256 fingerprint of the credential Pi resolved, a fixed conversation request time and a monotonic lifetime. The prefix request has eleven send conditions, including the block count, the image rule and an unchanged credential. The summary reply is validated with the Markdown parser. The prefix request has a 180-second deadline and a 90% partial miss warning. A reply another model served is unusable and is recorded as its own attempt. Zero-token calls are not steps. The idle cache policy warms or compacts an idle session. Its window runs from the conversation request. A refresh that reads under 90%, that another model served or whose credential changed ends warming. The credential check and the provider's own credential lookup are separate steps, so a key replaced between them is not caught. A turn's input holds the policy until the turn is admitted or refused, so no refresh or idle compaction starts beside the turn's preflight or compaction gate. A refresh has a 60-second deadline, and a turn waits for a refresh in flight before it sends anything, at most 5 seconds after that refresh is aborted. Idle compaction sends one request at most, and nothing once the server drains. When the messages after the capture add its first image, a size-triggered compaction sends the text request and idle compaction sends nothing. The policy has four settings | `src/core/prices.ts`, `components/stats-bar.tsx`, `src/core/contracts/chat.ts`, `src/server/compaction.ts`, `src/server/last-request.ts`, `src/server/cache-idle.ts`, `src/server/chat-handler.ts`, `src/core/settings.ts`, `src/core/settings-resolution.ts`, `src/server/settings-body.ts`, `components/settings/agent-section.tsx`, `docs/compaction-accounting.md`, `tests/session-cache-stats.test.ts`, `tests/session-cache-hit-rate.test.ts`, `tests/stats-cache-interaction.test.tsx`, `tests/compaction-prefix.test.ts`, `tests/cache-retention.test.ts`, `tests/cache-idle.test.ts`, `tests/settings-store.test.ts`, `tests/render-settings.test.tsx` |
 
 Prefer upstream behaviour for model admission, billing disclosure, question authority, persistence and rendering.
 Apply our wording and presentation preferences around those behaviours.
@@ -37,6 +39,11 @@ For example, use "situations that suggest the wrong method" and "targets least r
 Retain correct forms such as "sign-in" and "self-assessment", and preserve code, identifiers, filenames and quotations exactly.
 The [APA hyphenation principles](https://apastyle.apa.org/style-grammar-guidelines/spelling-hyphenation/hyphenation) explain the distinction between dictionary spellings and temporary compounds.
 Retain shutdown cancellation for discovery and queued credential refreshes; closing providers only on process exit can leave Next waiting for their HTTP requests.
+
+The fork runs Pi SDK 1.6.0 for `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core`, from local commit `f7e1a993`.
+Upstream `main` was on 1.5.2 when that commit was made.
+When upstream updates Pi, compare the incoming SDK changes with `package.json`, `package-lock.json` and the plugin lockfiles that commit also changed before choosing a version.
+Do not select a version by number alone; confirm that the fork's provider, caching and compaction tests pass on it.
 
 ## Intentional Conflict Resolutions: 0.4.0
 
@@ -144,6 +151,18 @@ The full dependency audit reported 16 vulnerable entries: two critical, four hig
 Production dependencies alone reported five: three high and two moderate.
 These checks use synthetic credentials, fixture endpoints and a synthetic CLI.
 They do not establish real sign-in, provider entitlement, Claude account use or live deployment acceptance.
+
+## Fixes Taken From Upstream Main
+
+Two fixes were cherry-picked from upstream `main` ahead of the next release tag.
+
+| Upstream Commit | Local Commit | Change |
+| --- | --- | --- |
+| `8b38deb5` | `f4e2e067` | Retry transient ChatGPT model discovery failures |
+| `e3cfff6e` | `e8ff6823` | Let the Claude CLI finish retrying a dropped stream |
+
+Before merging the next tag, check that it contains both upstream commits with `git merge-base --is-ancestor <commit> "$TAG"`.
+After the merge, confirm that the merged code retains both fixes, because upstream may have changed the same lines again before the tag.
 
 ## Future Updates
 
