@@ -47,6 +47,19 @@ describe("the settings store", () => {
 		assert.equal(older.compaction.idleThresholdTokens, 80_000);
 	});
 
+	it("prefixSummary defaults off, is kept as a boolean and dropped otherwise, and its PUT stores it", async () => {
+		assert.equal(resolveSettings(null).compaction.prefixSummary, false);
+		for (const [compaction, stored] of [[{ prefixSummary: true }, { prefixSummary: true }], [{ prefixSummary: false }, { prefixSummary: false }], [{ prefixSummary: "yes" }, {}]] as const) {
+			fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ version: 1, compaction }));
+			assert.deepEqual(readSettings()?.compaction, stored, JSON.stringify(compaction));
+		}
+		assert.equal(resolveSettings(readSettings()).compaction.prefixSummary, false, "an invalid value resolves to the default");
+		const response = await PUT(new Request("http://localhost/api/settings/compaction", { method: "PUT", body: JSON.stringify({ prefixSummary: true }) }), { params: Promise.resolve({ section: "compaction" }) });
+		assert.equal(response.status, 200, await response.clone().text());
+		assert.deepEqual(readSettings()?.compaction, { prefixSummary: true });
+		assert.equal(resolveSettings(readSettings()).compaction.prefixSummary, true);
+	});
+
 	it("the sanitizer clamps and rounds the window, floors the idle threshold and drops invalid values", () => {
 		const cases: Array<[unknown, unknown]> = [
 			[{ enabled: true, windowMinutes: 44.6 }, { enabled: true, windowMinutes: 45 }],

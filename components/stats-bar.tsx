@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
-import { CLAUDE_CODE_PROVIDER, isCacheRefresh, sessionCacheHitRate, subscriptionLabels, subscriptionLabel, type cliContextWindowOf, type SessionPricing, type TurnUsage } from "@/src/core";
+import { CLAUDE_CODE_PROVIDER, isMoneyOnlyEntry, sessionCacheHitRate, subscriptionLabels, subscriptionLabel, type cliContextWindowOf, type SessionPricing, type TurnUsage } from "@/src/core";
 import { formatTokens, formatUsd, planCostLabel, prettyModel } from "@/components/usage-format";
 import { ModelControl, catalogLimits, useModelCatalog } from "@/components/model-picker";
 import { usePopoverDismiss } from "@/components/popover-dismiss";
@@ -88,18 +88,18 @@ export function StatsBar({
 	const limit = contextLimitForModel(selectedModel, limits, cliContextWindow);
 	const contextLabel = formatContextMeasurement(contextTokens, limit);
 	const cacheHitRate = useMemo(() => sessionCacheHitRate({ turns }), [turns]);
-	// Cache refresh calls count toward money totals only; every count and
-	// list below covers real turns.
-	const realTurns = useMemo(() => turns.filter((turn) => !isCacheRefresh(turn)), [turns]);
+	// Cache refresh and compaction attempt entries count toward money totals
+	// only; every count and list below covers real turns.
+	const realTurns = useMemo(() => turns.filter((turn) => !isMoneyOnlyEntry(turn)), [turns]);
 	const { cost = 0, unpriced = realTurns.length, subscription = 0 } = pricing ?? {};
 	// Honest cost: show dollars only when at least one real turn or one
-	// refresh entry priced; otherwise "—" (never a fake $0.0000).
+	// money-only entry priced; otherwise "—" (never a fake $0.0000).
 	const pricedCount = realTurns.length - unpriced - subscription;
-	const pricedRefresh = turns.some((turn) => isCacheRefresh(turn) && (pricing?.turnCosts[turn.id] ?? null) !== null);
+	const pricedMoneyOnly = turns.some((turn) => isMoneyOnlyEntry(turn) && (pricing?.turnCosts[turn.id] ?? null) !== null);
 	const providers = pricing?.subscriptionProviders ?? subscriptionLabels(realTurns.map((turn) => turn.model));
 	const cliBilled = realTurns.some((turn) => turn.model.startsWith(`${CLAUDE_CODE_PROVIDER}:`));
 	const cache = pricing?.cache;
-	const costLabel = planCostLabel(pricedCount > 0 || pricedRefresh ? cost : null, cliBilled ? [...providers, "CLI"] : providers);
+	const costLabel = planCostLabel(pricedCount > 0 || pricedMoneyOnly ? cost : null, cliBilled ? [...providers, "CLI"] : providers);
 
 	return (
 		<div

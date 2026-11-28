@@ -299,3 +299,30 @@ test("refresh entries are counted and priced, add to cost, and never count as un
 	assert.equal(mixed.subscriptionProviders, undefined);
 	assert.equal(stats([real]).cache.refreshCost, 0);
 });
+
+test("compaction attempt entries add to cost when priced and count as nothing else", () => {
+	const attempt = (model = MODEL) => turn([step({ cacheReadTokens: 9_000 })], { kind: "compaction-attempt", model });
+	const a1 = attempt();
+	const real = warm();
+	const result = stats([real, a1]);
+	near(result.cost, callCost(real.steps[0]!, MODEL)! + callCost(a1.steps[0]!, MODEL)!);
+	assert.equal(result.cache.refreshes, 0);
+	assert.equal(result.cache.refreshCost, 0);
+	assert.equal(result.unpriced, 0);
+	assert.notEqual(result.turnCosts[a1.id], null, "the entry is still priced on its own");
+
+	const mixed = stats([real, attempt("chatgpt:gpt-5"), attempt("unknown:model")]);
+	near(mixed.cost, callCost(real.steps[0]!, MODEL)!);
+	assert.equal(mixed.unpriced, 0);
+	assert.equal(mixed.subscription, undefined);
+	assert.equal(mixed.subscriptionProviders, undefined);
+	assert.equal(mixed.cache.refreshes, 0);
+});
+
+test("compaction attempt entries between two real turns are skipped, not a break, and are not earlier cache use", () => {
+	const attempt = turn([step({ cacheReadTokens: 9_000 })], { kind: "compaction-attempt", model: "anthropic:claude-opus-4-5" });
+	const result = stats([warm(), attempt, cold()]).cache;
+	assert.equal(result.eligibleTurns, 1);
+	assert.equal(result.coldTurns, 1);
+	assert.equal(stats([turn([step()]), attempt, turn([step()])]).cache.eligibleTurns, 0);
+});

@@ -13,7 +13,11 @@
  * With both on, a session is warmed until the window ends, then compacted
  * once. A request that misses the cache is billed as a cache write of the
  * whole context, so whenever a check cannot show the entry is there, the
- * manager does nothing.
+ * manager does nothing. A refresh that reads less than 90% of the captured
+ * prompt from the cache counts as a miss.
+ *
+ * Timing uses the capture's monotonic clock (`performance.now()`), so a wall
+ * clock change cannot move a timer or extend the warm window.
  *
  * One record per chat holds its timer, the dispatch time of the last real
  * turn request and the abort controller of a refresh in flight. chat-handler
@@ -34,18 +38,27 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import type { PiEngine, ResolvedModelSpec } from "../agent/models.ts";
-import type { CallUsage } from "../core/contracts.ts";
 import { emit } from "../core/events.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { CacheWarmingSettings, CompactionSettings } from "../core/settings.ts";
-import { compactionInFlight, kickCompaction, projectedContextTokens, type CompactionDeps } from "./compaction.ts";
+import {
+	CACHE_READ_MIN_SHARE,
+	callUsage,
+	compactionInFlight,
+	kickCompaction,
+	projectedContextTokens,
+	promptTokensOf,
+	reportsTokens,
+	type CompactionDeps,
+} from "./compaction.ts";
 import { connectedWindows } from "./events-stream.ts";
-import { clearLastRequest, lastRequestOf, refreshLastRequest, type LastRequest } from "./last-request.ts";
+import { clearLastRequest, lastRequestOf, monotonicNow, refreshLastRequest, resolveRetention, type LastRequest } from "./last-request.ts";
 import { onServerShutdown } from "./shutdown.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 
 /** The clock and timers the manager uses. Tests inject their own. */
 export interface IdleClock {
+	/** The monotonic clock the capture uses (last-request.ts). */
 	now(): number;
 	/** Run `check` after `delayMs`; `check` resolves when the check is done. */
 	setTimer(check: () => Promise<void>, delayMs: number): unknown;
@@ -55,7 +68,7 @@ export interface IdleClock {
 /** Real time. Timers are unref'd so a pending check never keeps the
  *  process alive. */
 const systemClock: IdleClock = {
-	now: () => Date.now(),
+	now: monotonicNow,
 	setTimer: (check, delayMs) => {
 		const timer = setTimeout(() => void check(), delayMs);
 		timer.unref?.();
@@ -89,9 +102,9 @@ export interface CacheIdleHost {
 interface IdleState {
 	host: CacheIdleHost;
 	clock: IdleClock;
-	/** Dispatch time of the last real turn request. The warm window runs
-	 *  from it. */
-	turnDispatchedAt: number;
+	/** Send time of the last real turn request on the monotonic clock. The
+	 *  warm window runs from it. */
+	turnSentAt: number;
 	timer?: unknown;
 	/** The refresh in flight. */
 	refresh?: AbortController;
@@ -142,7 +155,7 @@ export function scheduleCacheIdle(chatId: string, host: CacheIdleHost): void {
 	const clock = host.clock ?? systemClock;
 	const entry = lastRequestOf(chatId, clock.now());
 	if (!entry) return;
-	const state: IdleState = { host, clock, turnDispatchedAt: entry.dispatchedAt };
+	const state: IdleState = { host, clock, turnSentAt: entry.sentAt };
 	chats().set(chatId, state);
 	arm(chatId, state, entry);
 }
@@ -151,8 +164,8 @@ export function scheduleCacheIdle(chatId: string, host: CacheIdleHost): void {
  *  lifetime, at least ten seconds before expiry. When that moment has
  *  passed, set no timer and forget the record. */
 function arm(chatId: string, state: IdleState, entry: LastRequest): void {
-	const delay = getCacheWarmingDelayMs(entry.expiresAt - entry.dispatchedAt);
-	const wait = delay === undefined ? 0 : entry.dispatchedAt + delay - state.clock.now();
+	const delay = getCacheWarmingDelayMs(entry.lifetimeMs);
+	const wait = delay === undefined ? 0 : entry.sentAt + delay - state.clock.now();
 	if (wait <= 0) {
 		release(chatId, state);
 		return;
@@ -209,39 +222,22 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 /** Does every warming precondition hold? */
 function warmable(state: IdleState, entry: LastRequest, engine: PiEngine, warming: Required<CacheWarmingSettings>, now: number): boolean {
 	if (!warming.enabled) return false;
-	if (now - state.turnDispatchedAt >= warming.windowMinutes * 60_000) return false;
-	if (state.host.cacheRetention() !== entry.retention) return false;
+	if (now - state.turnSentAt >= warming.windowMinutes * 60_000) return false;
+	// An unset setting resolves as Pi resolves it.
+	if (resolveRetention(state.host.cacheRetention()) !== entry.retention) return false;
 	if (engine.level !== entry.level) return false;
 	// The engine sends no reasoning when the level is off.
 	const reasoning = engine.level === "off" ? undefined : engine.level;
 	if (!isCacheWarmingReplayable(entry.model, { ...entry.options, reasoning })) return false;
-	const usage = entry.reply.usage;
-	const promptTokens = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
-	return evaluateCacheWarming(entry.model, promptTokens, "idle").economicsAvailable;
-}
-
-/** Does the usage report any token count above zero? */
-function reportsTokens(usage: Usage | undefined): boolean {
-	return !!usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0);
-}
-
-/** Pi usage as one recorded call, mapped as compaction maps it. */
-function callUsage(usage: Usage): CallUsage {
-	return {
-		inputTokens: usage.input,
-		outputTokens: usage.output,
-		cacheReadTokens: usage.cacheRead,
-		cacheWriteTokens: usage.cacheWrite,
-		cacheWrite1hTokens: usage.cacheWrite1h ?? 0,
-		reasoningTokens: usage.reasoning ?? 0,
-	};
+	return evaluateCacheWarming(entry.model, promptTokensOf(entry.reply.usage), "idle").economicsAvailable;
 }
 
 /** Send one refresh and act on its reply. */
 async function refresh(chatId: string, state: IdleState, entry: LastRequest, engine: PiEngine): Promise<void> {
 	const controller = new AbortController();
 	state.refresh = controller;
-	const dispatchedAt = state.clock.now();
+	const sentAt = state.clock.now();
+	const dispatchedAt = Date.now();
 	let reply: AssistantMessage | undefined;
 	let failure: unknown;
 	try {
@@ -254,8 +250,13 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 	// A new turn, a deletion or shutdown aborted the refresh and forgot the
 	// record: stop quietly.
 	if (controller.signal.aborted || chats().get(chatId) !== state) return;
-	if (reply && reply.stopReason !== "error" && reply.stopReason !== "aborted" && reply.usage?.cacheRead > 0) {
-		refreshLastRequest(chatId, dispatchedAt);
+	const finished = reply && reply.stopReason !== "error" && reply.stopReason !== "aborted";
+	// Positive cache reads do not prove a full hit: the refresh must read
+	// most of the captured prompt.
+	const cacheRead = reply?.usage?.cacheRead ?? 0;
+	const promptTokens = promptTokensOf(entry.reply.usage);
+	if (finished && cacheRead > 0 && cacheRead >= CACHE_READ_MIN_SHARE * promptTokens) {
+		refreshLastRequest(chatId, sentAt, dispatchedAt);
 		const refreshed = lastRequestOf(chatId, state.clock.now());
 		if (refreshed) arm(chatId, state, refreshed);
 		else release(chatId, state);
@@ -263,7 +264,8 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 	}
 	// A miss wrote the context to the cache again at full price, or the
 	// request failed: the entry can no longer be shown to be there.
-	console.warn(`[chat ${chatId}] prompt cache refresh failed or read no cached tokens; idle warming stops until the next turn`, ...(failure === undefined ? [] : [failure]));
+	if (finished) console.warn(`[chat ${chatId}] prompt cache refresh read ${cacheRead} cached tokens of the ${promptTokens}-token captured prompt; idle warming stops until the next turn`);
+	else console.warn(`[chat ${chatId}] prompt cache refresh failed; idle warming stops until the next turn`, ...(failure === undefined ? [] : [failure]));
 	clearLastRequest(chatId);
 	release(chatId, state);
 }
@@ -278,7 +280,7 @@ function recordRefresh(chatId: string, state: IdleState, entry: LastRequest, usa
 		id: crypto.randomUUID(),
 		kind: "cache-refresh",
 		messageId: replied.id,
-		at: new Date(state.clock.now()).toISOString(),
+		at: new Date().toISOString(),
 		model: entry.modelId,
 		steps: [callUsage(usage)],
 	});

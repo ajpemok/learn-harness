@@ -22,12 +22,15 @@
  *     starts small.
  *
  * The summary is written by the session's OWN conversation model (owner
- * ruling). While the conversation's prompt cache is still warm, the summary
- * request is the conversation's last request plus the messages since and one
- * instruction, so the provider reads the cached prefix. Otherwise, or when
- * that reply is unusable, the zero-tool one-shot sub-agent summarises the
- * span as text without requesting caching. Usage lands in the chat's
- * append-only turns log (the money channel) keyed by the marker's id.
+ * ruling). When the `compaction.prefixSummary` setting is on (idle
+ * compaction always) and the conversation's prompt cache is still warm, the
+ * summary request is the conversation's last request plus the messages since
+ * and one instruction, so the provider reads the cached prefix. Otherwise, or
+ * when that reply is unusable, the zero-tool one-shot sub-agent summarises
+ * the span as text without requesting caching. Usage lands in the chat's
+ * append-only turns log (the money channel) keyed by the marker's id; a
+ * compaction that saves no marker records its billed calls as a
+ * compaction-attempt entry.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -50,11 +53,16 @@ import {
 	COMPACTION_RESERVE_TOKENS,
 	estimateContextTokens,
 	estimateTokens,
+	INTERRUPTED_TEXT,
 	newCompactionMarker,
 	planTreeToText,
+	pluginQuestionCallsOf,
+	questionCallsOf,
+	QUESTION_WAITING_TEXT,
 	serializeForSummary,
 	SUMMARY_HEADINGS,
 	toLlmMessages,
+	type CallUsage,
 	type CompactionDetails,
 	type ChatRecord,
 	type LhMessage,
@@ -64,7 +72,7 @@ import { emit } from "../core/events.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
-import { clearLastRequest, type LastRequest } from "./last-request.ts";
+import { clearLastRequest, monotonicNow, resolveRetention, type LastRequest } from "./last-request.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 
 /** The summarizer's system prompt — server-owned operational framing,
@@ -74,14 +82,26 @@ const SUMMARIZER_SYSTEM_PROMPT =
 
 /** The one-shot text summary call: zero tools, one turn, text out. The
  *  engine is the conversation's model with caching turned off
- *  (`textSummaryEngine`). Injectable for tests. */
+ *  (`textSummaryEngine`). A call that fails after the provider reported
+ *  usage throws a `SummaryFailedError` carrying it. Injectable for tests. */
 export type Summarizer = (prompt: string, engine: PiEngine) => Promise<{ summary: string; usage: Usage }>;
+
+/** A text summary call that failed after the provider reported its usage. */
+export class SummaryFailedError extends Error {
+	constructor(message: string, readonly usage: Usage) {
+		super(message);
+		this.name = "SummaryFailedError";
+	}
+}
 
 /** A summary request built on the conversation's last request. */
 export interface PrefixSummaryRequest {
 	model: Model<Api>;
 	context: LastRequest["context"];
 	options: LastRequest["options"];
+	/** Aborts the request when its deadline (PREFIX_SUMMARY_DEADLINE_MS)
+	 *  passes. */
+	signal: AbortSignal;
 }
 
 /** Send a prefix summary request and return the final assistant message.
@@ -91,7 +111,7 @@ export type PrefixSummarizer = (request: PrefixSummaryRequest, engine: PiEngine)
 /** The production prefix summarizer: one provider request through the
  *  engine's stream function. No agent loop runs, so no tool executes. */
 async function streamPrefixSummary(request: PrefixSummaryRequest, engine: PiEngine): Promise<AssistantMessage> {
-	return engine.streamFn(request.model, request.context, request.options).result();
+	return engine.streamFn(request.model, request.context, { ...request.options, signal: request.signal }).result();
 }
 
 /** The production text summarizer over the sub-agent seam. */
@@ -122,9 +142,11 @@ export async function subagentSummarizer(prompt: string, engine: PiEngine): Prom
 	// A provider-declared incomplete response is not a usable checkpoint,
 	// even when it contains nonempty text. Match Pi's compaction failure
 	// semantics: leave the existing history and prior summary untouched.
+	// The call was still billed, so the error carries its usage.
 	if (newMessages.some((message) => message.role === "assistant" && message.stopReason === "length")) {
-		throw new Error("Compaction summary hit the output limit and is incomplete");
+		throw new SummaryFailedError("Compaction summary hit the output limit and is incomplete", usage);
 	}
+	// A blank summary is returned with its usage; the service rejects it.
 	return { summary: text, usage };
 }
 
@@ -141,12 +163,17 @@ export interface CompactionDeps {
 	 *  summary request. */
 	textSummaryEngine: PiEngine;
 	/** The cache retention reader `engine` applies. The prefix path runs
-	 *  only when it returns the retention the captured request used. */
+	 *  only when it resolves (`resolveRetention`) to the retention the
+	 *  captured request used. */
 	cacheRetention?: () => CacheRetention | undefined;
 	/** The chat's published conversation request (last-request.ts). */
 	lastRequest?: () => LastRequest | undefined;
-	/** Clock for the cache lifetime check (tests); default Date.now. */
+	/** The monotonic clock for the cache lifetime check (tests); default
+	 *  performance.now, the capture's clock. */
 	now?: () => number;
+	/** The `compaction.prefixSummary` setting. A size-triggered compaction
+	 *  tries the prefix summary request only when it is true. */
+	prefixSummary?: boolean;
 	/** provider:id of the engine (usage + marker provenance). */
 	modelId: string;
 	/** The session kind (summarizer wording: tutor vs practice). */
@@ -170,8 +197,9 @@ export interface CompactionDeps {
 	 *  `engine.streamFn`. */
 	summarizePrefix?: PrefixSummarizer;
 	/** Summarise only when the prefix summary request can be built (idle
-	 *  compaction). Once that request is sent, the text fallback still
-	 *  applies to an unusable reply. */
+	 *  compaction), whatever `prefixSummary` says. Once that request is
+	 *  sent, the text fallback still applies to an unusable reply, but not
+	 *  to a request its deadline aborted. */
 	requirePrefix?: boolean;
 }
 
@@ -180,14 +208,22 @@ export interface CompactionDeps {
 /** The prefix path needs this much of the cache lifetime left. */
 const PREFIX_CACHE_MARGIN_MS = 10_000;
 
+/** The prefix summary request is aborted when it has not finished after
+ * this long. */
+export const PREFIX_SUMMARY_DEADLINE_MS = 180_000;
+
 /** The most content blocks the replay may add after the captured request.
  * Anthropic finds an earlier cache entry by looking back about 20 block
  * positions from a cache breakpoint. The replay moves the message breakpoint
  * from the end of the captured request to the instruction, so the captured
- * request's end must sit within that lookback. The count covers the
- * projected messages from the last assistant message onward plus the
- * instruction; 12 leaves room for blocks the provider conversion adds. */
+ * request's end must sit within that lookback. The count (`suffixBlocks`)
+ * covers the projected messages from the last assistant message onward plus
+ * the instruction, counted high for the blocks Pi's conversion adds. */
 export const PREFIX_SUFFIX_BLOCK_LIMIT = 12;
+
+/** The share of the captured prompt a prefix reply or a refresh must read
+ * from the cache. Below it, the provider missed part of the cached prefix. */
+export const CACHE_READ_MIN_SHARE = 0.9;
 
 /** Deep equality over JSON data. A property whose value is undefined counts
  * as absent, because the saved record is read back from JSON. */
@@ -225,25 +261,74 @@ function isCapturedReply(saved: AssistantMessage, reply: AssistantMessage): bool
 	);
 }
 
-/** Content blocks in a message; string content is one block. */
-function blockCount(message: Message): number {
-	return typeof message.content === "string" ? 1 : message.content.length;
+/** The content blocks of a message; string content is one text block. */
+function blocksOf(message: Message): readonly { type: string }[] {
+	return typeof message.content === "string" ? [{ type: "text" }] : message.content;
 }
 
-/** Build the prefix summary request, or return null when the text path
- * must run instead. Every numbered condition must hold. */
+/** The blocks a message counts toward PREFIX_SUFFIX_BLOCK_LIMIT. Pi wraps a
+ * tool result in a block of its own and may move each image out of it, so a
+ * tool result counts one for its wrapper, one per content block and one more
+ * per image block. Every other message counts its content blocks. */
+function suffixBlocks(message: Message): number {
+	const blocks = blocksOf(message);
+	if (message.role !== "toolResult") return blocks.length;
+	return 1 + blocks.length + blocks.filter((block) => block.type === "image").length;
+}
+
+/** Does any message hold an image block, tool results included? */
+function hasImage(messages: readonly Message[]): boolean {
+	return messages.some((message) => message.role !== "system" && blocksOf(message).some((block) => block.type === "image"));
+}
+
+/** The ids of the question calls in the record's last assistant message that
+ * are still waiting for the learner, by the pending-question rules for
+ * builtin and plugin questions. */
+function waitingCallIds(messages: readonly LhMessage[]): Set<string> {
+	const last = messages.findLast((message) => message.role === "assistant");
+	if (!last) return new Set();
+	return new Set([
+		...questionCallsOf(messages)
+			.filter((call) => call.status === "answerable" && call.messageId === last.id)
+			.map((call) => call.toolCallId),
+		...pluginQuestionCallsOf(messages)
+			.filter((call) => call.status === "answerable" && call.occurrence.messageId === last.id)
+			.map((call) => call.occurrence.toolCallId),
+	]);
+}
+
+/** The suffix with the interrupted result toLlmMessages supplies for each
+ * waiting question call replaced by QUESTION_WAITING_TEXT. Those results
+ * follow the last assistant message (suffix[0]) directly. */
+function withWaitingQuestions(suffix: readonly Message[], waiting: ReadonlySet<string>): Message[] {
+	const out = [...suffix];
+	for (let i = 1; i < out.length; i++) {
+		const message = out[i]!;
+		if (message.role !== "toolResult") break;
+		if (!waiting.has(message.toolCallId) || message.isError) continue;
+		if (!sameData(message.content, [{ type: "text", text: INTERRUPTED_TEXT }])) continue;
+		out[i] = { ...message, content: [{ type: "text", text: QUESTION_WAITING_TEXT }] };
+	}
+	return out;
+}
+
+/** Build the prefix summary request, with the prompt size of the captured
+ * reply, or return null when the text path must run instead. Every numbered
+ * condition must hold. */
 function prefixSummaryRequest(
 	deps: CompactionDeps,
 	messages: readonly LhMessage[],
 	tokensBefore: number,
 	instruction: string,
 	now: number,
-): PrefixSummaryRequest | null {
+	signal: AbortSignal,
+): { request: PrefixSummaryRequest; capturedPromptTokens: number } | null {
 	// 1. A published capture from the session's current model.
 	const captured = deps.lastRequest?.();
 	if (!captured || captured.modelId !== deps.modelId) return null;
-	// 2. The engine would apply the retention the captured request used.
-	if (deps.cacheRetention?.() !== captured.retention) return null;
+	// 2. The engine would apply the retention the captured request used. An
+	// unset setting resolves as Pi resolves it.
+	if (resolveRetention(deps.cacheRetention?.()) !== captured.retention) return null;
 	// 3. The engine would apply the thinking level the captured request used.
 	const level = deps.engine.level;
 	if (level !== captured.level) return null;
@@ -275,36 +360,69 @@ function prefixSummaryRequest(
 	if (conversation.length !== lastAssistant) return null;
 	if (!conversation.every((message, i) => sameData(message, projection[i]))) return null;
 	// 9. The provider can still find the captured entry from the new
-	// breakpoint on the instruction.
-	const suffix = projection.slice(lastAssistant);
-	if (suffix.reduce((count, message) => count + blockCount(message), 1) > PREFIX_SUFFIX_BLOCK_LIMIT) return null;
+	// breakpoint on the instruction, which counts one block.
+	const suffix = withWaitingQuestions(projection.slice(lastAssistant), waitingCallIds(messages));
+	if (suffix.reduce((count, message) => count + suffixBlocks(message), 1) > PREFIX_SUFFIX_BLOCK_LIMIT) return null;
+	// 10. The suffix does not add the request's first image block.
+	if (!hasImage(sent) && hasImage(suffix)) return null;
 
-	const instructionMessage: Message = { role: "user", content: [{ type: "text", text: instruction }], timestamp: now };
+	const instructionMessage: Message = { role: "user", content: [{ type: "text", text: instruction }], timestamp: Date.now() };
 	return {
-		model: captured.model,
-		context: normalizeContext({ messages: [...sent, ...suffix, instructionMessage] }),
-		options: captured.options,
+		request: {
+			model: captured.model,
+			context: normalizeContext({ messages: [...sent, ...suffix, instructionMessage] }),
+			options: captured.options,
+			signal,
+		},
+		capturedPromptTokens: promptTokensOf(captured.reply.usage),
 	};
 }
 
-/** Does the text hold every summary heading on its own line, in order, each
- * followed by non-blank content before the next heading or the end? */
+/** Does the text hold the four summary headings, in order, as top-level
+ * lines outside fenced code blocks and block quotes, with the first heading
+ * as its first line, each heading followed by non-blank content, and no
+ * other `## ` heading between them? */
 function hasSummarySections(text: string): boolean {
-	const lines = text.split("\n");
-	let next = 0;
-	for (const [index, heading] of SUMMARY_HEADINGS.entries()) {
-		const at = lines.findIndex((line, i) => i >= next && line.trimEnd() === heading);
-		if (at === -1) return false;
-		// The previous section needs content between its heading and this one.
-		if (index > 0 && !lines.slice(next, at).some((line) => line.trim())) return false;
-		next = at + 1;
+	const lines = text.trim().split("\n").map((line) => line.trimEnd());
+	if (lines[0] !== SUMMARY_HEADINGS[0]) return false;
+	// The top-level lines: those outside fenced code blocks and block quotes.
+	const topLevel: boolean[] = [];
+	let fence: { char: string; length: number } | null = null;
+	for (const line of lines) {
+		const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+		if (fence) {
+			topLevel.push(false);
+			if (marker && marker[0] === fence.char && marker.length >= fence.length && !line.trim().slice(marker.length).trim()) fence = null;
+			continue;
+		}
+		if (marker) {
+			fence = { char: marker[0]!, length: marker.length };
+			topLevel.push(false);
+			continue;
+		}
+		topLevel.push(!/^ {0,3}>/.test(line));
 	}
-	return lines.slice(next).some((line) => line.trim());
+	let heading = 0;
+	let hasContent = false;
+	for (const [i, line] of lines.entries()) {
+		if (i === 0) continue;
+		const isHeading = topLevel[i] && line.startsWith("## ");
+		if (isHeading && heading < SUMMARY_HEADINGS.length - 1) {
+			// Between two required headings, the next top-level `## ` heading
+			// must be the next required one, after content.
+			if (line !== SUMMARY_HEADINGS[heading + 1] || !hasContent) return false;
+			heading++;
+			hasContent = false;
+			continue;
+		}
+		if (line.trim()) hasContent = true;
+	}
+	return heading === SUMMARY_HEADINGS.length - 1 && hasContent;
 }
 
 /** The summary in a prefix reply, or null when the reply is unusable: an
- * error, abort or output-limit stop, a tool call, or text without the four
- * section headings in order, each followed by content. */
+ * error, abort or output-limit stop, a tool call, or text that fails
+ * `hasSummarySections`. */
 function prefixSummaryText(reply: AssistantMessage): string | null {
 	if (reply.stopReason === "error" || reply.stopReason === "aborted" || reply.stopReason === "length") return null;
 	if (reply.content.some((block) => block.type === "toolCall")) return null;
@@ -315,9 +433,26 @@ function prefixSummaryText(reply: AssistantMessage): string | null {
 	return hasSummarySections(text) ? text : null;
 }
 
+/** The prompt size of a reply: fresh input plus cache reads and writes. */
+export function promptTokensOf(usage: Usage | undefined): number {
+	return (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+}
+
 /** Does the usage report any token count above zero? */
-function reportsTokens(usage: Usage | undefined): boolean {
+export function reportsTokens(usage: Usage | undefined): boolean {
 	return !!usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0);
+}
+
+/** Pi usage as one recorded call. */
+export function callUsage(usage: Usage): CallUsage {
+	return {
+		inputTokens: usage.input,
+		outputTokens: usage.output,
+		cacheReadTokens: usage.cacheRead,
+		cacheWriteTokens: usage.cacheWrite,
+		cacheWrite1hTokens: usage.cacheWrite1h ?? 0,
+		reasoningTokens: usage.reasoning ?? 0,
+	};
 }
 
 // ─── the registry (module-global on globalThis, jobs.ts's pattern) ─────────
@@ -437,39 +572,61 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	});
 
 	let announced = false;
+	// One usage entry per billed call, in call order.
+	const billed: Usage[] = [];
+	let saved = false;
+	const deadline = new AbortController();
+	let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		// One usage entry per billed call, in call order.
-		const billed: Usage[] = [];
 		let summary: string | null = null;
-		const now = (deps.now ?? Date.now)();
-		const request = prefixSummaryRequest(deps, messages, tokensBefore, buildPrefixCompactionInstruction({ planTreeText, kind: deps.kind }), now);
+		const now = (deps.now ?? monotonicNow)();
+		// A size-triggered compaction tries the cached prefix only when the
+		// setting allows it; idle compaction always does.
+		const built = deps.requirePrefix || deps.prefixSummary
+			? prefixSummaryRequest(deps, messages, tokensBefore, buildPrefixCompactionInstruction({ planTreeText, kind: deps.kind }), now, deadline.signal)
+			: null;
 		// Nothing is summarised, so no running status is announced.
-		if (!request && deps.requirePrefix) return;
+		if (!built && deps.requirePrefix) return;
 		emit("compaction-changed", { chatId, running: true });
 		announced = true;
-		if (request) {
+		if (built) {
 			// One attempt per capture: whatever the outcome, a later compaction
 			// cannot send the same request again.
 			clearLastRequest(chatId);
 			let reply: AssistantMessage | null = null;
+			deadlineTimer = setTimeout(() => deadline.abort(), PREFIX_SUMMARY_DEADLINE_MS);
 			try {
-				reply = await (deps.summarizePrefix ?? streamPrefixSummary)(request, deps.engine);
+				reply = await (deps.summarizePrefix ?? streamPrefixSummary)(built.request, deps.engine);
 			} catch (err) {
-				console.warn(`[chat ${chatId}] prefix compaction summary failed; summarising as text:`, err);
+				console.warn(`[chat ${chatId}] prefix compaction summary failed:`, err);
+			} finally {
+				clearTimeout(deadlineTimer);
 			}
 			if (reply) {
 				// A reply that reports any tokens is a billed step, whatever its
 				// stop reason.
 				if (reportsTokens(reply.usage)) billed.push(reply.usage);
-				if (!(reply.usage?.cacheRead > 0)) console.warn(`[chat ${chatId}] prefix compaction summary read no cached tokens; the provider missed the cache`);
+				// Positive cache reads do not prove a full hit: the reply must
+				// read most of the captured prompt.
+				const cacheRead = reply.usage?.cacheRead ?? 0;
+				if (cacheRead < CACHE_READ_MIN_SHARE * built.capturedPromptTokens) {
+					console.warn(`[chat ${chatId}] prefix compaction summary read ${cacheRead} cached tokens of the ${built.capturedPromptTokens}-token captured prompt; the provider missed part of the cache`);
+				}
 				summary = prefixSummaryText(reply);
 			}
+			// Idle compaction sends nothing more after its deadline passed.
+			if (summary === null && deadline.signal.aborted && deps.requirePrefix) return;
 		}
 		if (summary === null) {
 			const summarize = deps.summarize ?? subagentSummarizer;
-			const text = await summarize(prompt, deps.textSummaryEngine);
-			billed.push(text.usage);
-			summary = text.summary;
+			try {
+				const text = await summarize(prompt, deps.textSummaryEngine);
+				billed.push(text.usage);
+				summary = text.summary;
+			} catch (err) {
+				if (err instanceof SummaryFailedError) billed.push(err.usage);
+				throw err;
+			}
 		}
 		const trimmed = summary.trim();
 		if (!trimmed) return; // an empty summary is a refusal artifact — leave the record honest
@@ -489,6 +646,7 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		if (!current) throw new Error(`Chat not found: ${chatId}`);
 		const end = messages.length;
 		deps.chatStore.saveMessages(chatId, [...current.messages.slice(0, end), marker, ...current.messages.slice(end)]);
+		saved = true;
 		// The next conversation request starts from the summary, so the
 		// captured request no longer describes it.
 		clearLastRequest(chatId);
@@ -500,14 +658,7 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 			messageId: marker.id,
 			at: details.at,
 			model: deps.modelId,
-			steps: billed.map((usage) => ({
-				inputTokens: usage.input,
-				outputTokens: usage.output,
-				cacheReadTokens: usage.cacheRead,
-				cacheWriteTokens: usage.cacheWrite,
-				cacheWrite1hTokens: usage.cacheWrite1h ?? 0,
-				reasoningTokens: usage.reasoning ?? 0,
-			})),
+			steps: billed.map(callUsage),
 		});
 		// Notify-then-fetch: the record gained the marker (the client's
 		// dividers appear) and the status event ends the send gate.
@@ -518,7 +669,33 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		// extraction trigger).
 		console.error(`[chat ${chatId}] compaction failed:`, err);
 	} finally {
+		clearTimeout(deadlineTimer);
+		if (!saved) recordAttempt(deps, chatId, billed);
 		if (announced) emit("compaction-changed", { chatId, running: false });
+	}
+}
+
+/** Record the billed calls of a compaction that saved no marker as one
+ * compaction-attempt entry keyed to the saved record's last assistant
+ * message. Only calls that reported a token count above zero are steps;
+ * with none, nothing is recorded. */
+function recordAttempt(deps: CompactionDeps, chatId: string, billed: readonly Usage[]): void {
+	const steps = billed.filter(reportsTokens);
+	if (!steps.length) return;
+	try {
+		const replied = deps.chatStore.getChat(chatId)?.messages.findLast((message) => message.role === "assistant");
+		if (!replied) return;
+		deps.chatStore.appendTurnUsage(chatId, {
+			id: crypto.randomUUID(),
+			kind: "compaction-attempt",
+			messageId: replied.id,
+			at: new Date().toISOString(),
+			model: deps.modelId,
+			steps: steps.map(callUsage),
+		});
+		emit("record-changed", { chatId });
+	} catch (err) {
+		console.error(`[chat ${chatId}] compaction attempt usage was not recorded:`, err);
 	}
 }
 

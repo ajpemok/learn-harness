@@ -215,6 +215,25 @@ describe("AgentSection (thin SSR)", () => {
 		assert.ok(!tagOf(mixed, "input-cache-warming-window").includes("disabled"));
 		assert.ok(tagOf(mixed, "input-idle-compaction-threshold").includes("disabled"));
 	});
+	it("the prefix summary toggle sits below the reasoning row and above the warming toggle, off by default", () => {
+		const render = (compaction?: { prefixSummary?: boolean }) => {
+			const html = renderToStaticMarkup(<AgentSection
+				agent={undefined} models={undefined} graph={undefined} compaction={compaction} cacheWarming={undefined}
+				onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} onCacheWarmingChange={() => true}
+			/>);
+			return html.split('data-testid="group-context"')[1]?.split('data-testid="group-prompts"')[0] ?? "";
+		};
+		const label = "Reuse Prompt Cache for Compaction Summaries";
+		const off = render();
+		const reasoning = off.indexOf('data-testid="compaction-row-reasoning"');
+		const row = off.indexOf(`>${label}</span>`);
+		const toggle = off.indexOf('data-testid="toggle-prefix-summary"');
+		const warming = off.indexOf(">Keep Prompt Cache Warm While Idle</span>");
+		assert.ok(reasoning >= 0 && row > reasoning && toggle > row && warming > toggle, "below the reasoning row, above the warming row");
+		assert.ok(tagOf(off, "toggle-prefix-summary").includes('aria-checked="false"'));
+		assert.ok(tagOf(off, "toggle-prefix-summary").includes(`aria-label="${label}"`));
+		assert.ok(tagOf(render({ prefixSummary: true }), "toggle-prefix-summary").includes('aria-checked="true"'));
+	});
 	it("Models exposes worker concurrency with exact help text and an unset default of 8", () => {
 		const render = (agent: { workerRequestConcurrency?: number } | undefined) => renderToStaticMarkup(
 			<AgentSection agent={agent} models={undefined} graph={undefined} compaction={undefined} onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} />,

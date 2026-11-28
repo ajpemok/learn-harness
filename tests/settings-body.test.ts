@@ -307,6 +307,21 @@ describe("idle compaction in parseCompactionSettingsBody", () => {
 	});
 });
 
+describe("prefixSummary in parseCompactionSettingsBody", () => {
+	it("parses the switch and rejects a non-boolean", () => {
+		for (const prefixSummary of [true, false]) {
+			const r = parseCompactionSettingsBody({ prefixSummary });
+			assert.ok(r.ok);
+			assert.deepEqual(r.settings, { prefixSummary });
+		}
+		for (const prefixSummary of ["true", 1, null]) {
+			const r = parseCompactionSettingsBody({ prefixSummary });
+			assert.ok(!r.ok);
+			assert.match(r.error, /prefixSummary must be true or false/);
+		}
+	});
+});
+
 describe("parseCacheWarmingSettingsBody", () => {
 	it("parses the switch and the window, rounding the window to whole minutes; absent = the empty section", () => {
 		const r = parseCacheWarmingSettingsBody({ enabled: true, windowMinutes: 44.6 });

@@ -175,6 +175,22 @@ test("the cost shows dollars when only refresh entries are priced", async () => 
 		assert.equal(row("stats-cost"), `${formatUsd(one)} + ChatGPT`, "a subscription session with a priced refresh");
 		assert.equal(row("stats-cache-refreshes"), `Cache refreshes1 · ${formatUsd(one)}`);
 		assert.equal(host.querySelectorAll("li").length, 1);
+
+		await act(async () => render([entry("attempt", { kind: "compaction-attempt" })]));
+		assert.equal(row("stats-cost"), formatUsd(one), "an attempt-only log shows its cost");
+		assert.equal(host.querySelectorAll("li").length, 0, "an attempt is not a turn");
+		for (const id of ["stats-cold-turns", "stats-cold-extra-cost", "stats-cache-refreshes"]) assert.equal(row(id), null, `${id} for an attempt`);
+		assert.equal([...host.querySelectorAll('[data-testid="stats-detail"] span')].some((el) => el.textContent === "Unpriced turns"), false);
+
+		await act(async () => render([entry("a"), entry("attempt", { kind: "compaction-attempt" }), entry("b")]));
+		assert.equal(row("stats-cost"), formatUsd(3 * one), "real turns and the attempt");
+		const items = [...host.querySelectorAll("li")].map((el) => el.textContent);
+		assert.equal(items.length, 2, "only the real turns are listed");
+		assert.match(items[1]!, /^#2 · /);
+
+		await act(async () => render([entry("attempt", { kind: "compaction-attempt", model: "unknown:model" })]));
+		assert.equal(row("stats-cost"), "—", "an unpriced attempt alone shows no dollars");
+		assert.equal([...host.querySelectorAll('[data-testid="stats-detail"] span')].some((el) => el.textContent === "Unpriced turns"), false, "and is not an unpriced turn");
 	} finally {
 		await act(async () => root.unmount()); host.remove(); globalThis.fetch = originalFetch;
 	}

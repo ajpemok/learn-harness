@@ -28,6 +28,12 @@ export function isCacheRefresh(turn: Pick<TurnUsage, "kind">): boolean {
 	return turn.kind === "cache-refresh";
 }
 
+/** Cache refresh and compaction attempt entries count toward money totals
+ * only. Neither is a conversation turn. */
+export function isMoneyOnlyEntry(turn: Pick<TurnUsage, "kind">): boolean {
+	return turn.kind === "cache-refresh" || turn.kind === "compaction-attempt";
+}
+
 export function isChatGPTPlan(model: string | undefined): boolean {
 	return model?.startsWith("chatgpt:") === true;
 }
@@ -66,7 +72,7 @@ export function sessionCacheHitRate(record: Pick<ChatRecord, "turns">): number |
 	let promptTokens = 0;
 	let cacheReadTokens = 0;
 	for (const turn of record.turns ?? []) {
-		if (isCacheRefresh(turn)) continue;
+		if (isMoneyOnlyEntry(turn)) continue;
 		for (const step of turn.steps) {
 			const input = step.inputTokens;
 			const read = step.cacheReadTokens ?? 0;
@@ -93,8 +99,10 @@ export function turnCost(turn: Pick<TurnUsage, "model" | "steps">, price: CallPr
 
 /** Folds the turn log into session totals. `price` is the ordinary pricer.
  * `apiRatePrice` prices subscription and CLI models at their API provider's
- * rates; only the cold-turn extra cost uses it. Refresh entries add to `cost`
- * when priced and never count as unpriced or subscription turns. */
+ * rates; only the cold-turn extra cost uses it. Refresh and compaction attempt
+ * entries add to `cost` when priced and never count as unpriced or
+ * subscription turns. Only refresh entries count toward `refreshes` and
+ * `refreshCost`. */
 export function sessionCost(record: Pick<ChatRecord, "turns" | "messages">, price: CallPricer, apiRatePrice: CallPricer): SessionPricing {
 	let cost = 0;
 	let unpriced = 0;
@@ -115,6 +123,10 @@ export function sessionCost(record: Pick<ChatRecord, "turns" | "messages">, pric
 			}
 			continue;
 		}
+		if (isMoneyOnlyEntry(turn)) {
+			if (dollars !== null) cost += dollars;
+			continue;
+		}
 		realModels.push(turn.model);
 		if (isSubscriptionModel(turn.model)) subscription++;
 		else if (dollars === null) unpriced++;
@@ -128,7 +140,7 @@ const isCount = (value: number | undefined): value is number => value !== undefi
 const isPositive = (value: number | undefined): boolean => value !== undefined && Number.isFinite(value) && value > 0;
 
 /** Counts cold cache turns and prices what each cost beyond a warm start.
- * Refresh entries are skipped. A compaction entry (keyed to a compaction
+ * Refresh and compaction attempt entries are skipped. A compaction entry (keyed to a compaction
  * marker) breaks the chain between two real turns. A real turn is eligible
  * when it follows a real turn on the same model with no compaction between,
  * its first step reports fresh input, cache reads and cache writes, and an
@@ -147,7 +159,7 @@ function sessionCacheStats(record: Pick<ChatRecord, "turns" | "messages">, price
 	let compactedSincePrevious = false;
 	let cacheUsed = false;
 	for (const turn of record.turns ?? []) {
-		if (isCacheRefresh(turn)) continue;
+		if (isMoneyOnlyEntry(turn)) continue;
 		if (markers.has(turn.messageId)) {
 			compactedSincePrevious = true;
 			continue;

@@ -202,6 +202,7 @@ function settleCompactionDeps(chatId: string): CompactionDeps | null {
 		modelId: kickModelId,
 		kind: freshRecord.kind === "practice" ? "practice" : hasProbeDone(freshRecord.messages) ? "teach" : "probe",
 		includeReasoning: fresh.compaction.includeReasoning,
+		prefixSummary: fresh.compaction.prefixSummary,
 		thresholdTokens: effectiveThresholdTokens(
 			fresh.compaction?.thresholdTokens,
 			catalogContextLimits().get(kickModelId),
@@ -450,6 +451,7 @@ export async function handleChatInput(
 			modelId: modelIdForCompaction,
 			kind: record.kind === "practice" ? "practice" : hasProbeDone(record.messages) ? "teach" : "probe",
 			includeReasoning: effective.compaction.includeReasoning,
+			prefixSummary: effective.compaction.prefixSummary,
 			thresholdTokens,
 			systemPromptTokens,
 			projectMessages: (current) => {
