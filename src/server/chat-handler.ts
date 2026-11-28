@@ -60,7 +60,7 @@ import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight, type CompactionDeps } from "./compaction.ts";
 import { captureRequests, lastRequestOf } from "./last-request.ts";
-import { awaitCacheRefresh, cancelCacheIdle, scheduleCacheIdle, type CacheIdleHost } from "./cache-idle.ts";
+import { awaitCacheRefresh, cancelCacheIdle, holdCacheIdle, scheduleCacheIdle, type CacheIdleHost } from "./cache-idle.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
 import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
 import { emit } from "../core/events.ts";
@@ -269,6 +269,26 @@ export async function handleChatInput(
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
 ): Promise<Response> {
+	// The idle cache manager sends no refresh and starts no idle compaction
+	// for the chat while its input is admitted. `admitChatInput` releases the
+	// hold once the turn is admitted and the idle policy is cancelled; every
+	// other exit releases it here.
+	const releaseIdleHold = holdCacheIdle(chatId);
+	try {
+		return await admitChatInput(chatId, input, releaseIdleHold, buildAgent, sideContext);
+	} finally {
+		releaseIdleHold();
+	}
+}
+
+/** `handleChatInput` while the chat's idle cache manager is held. */
+async function admitChatInput(
+	chatId: string,
+	input: TurnInput,
+	releaseIdleHold: () => void,
+	buildAgent: ((opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent) | undefined,
+	sideContext: Pick<SideChatService, "snapshot">,
+): Promise<Response> {
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
 	const initialRecord = stores.chatStore.getChat(chatId);
 	if (!initialRecord) {
@@ -438,8 +458,10 @@ export async function handleChatInput(
 	const sideBudgetError = () => new Error(SIDE_CONTEXT_BUDGET_ERROR);
 	const beforeCompaction = record.messages;
 	// An idle cache refresh still in flight must settle before the compaction
-	// gate. The idle timer stays until the turn is admitted below, so an input
-	// rejected after the gate leaves the idle policy in place.
+	// gate. The hold keeps a new refresh from starting meanwhile. The idle
+	// timer stays until the turn is admitted below, so an input rejected after
+	// the gate leaves the idle policy in place. The wait ends 5 seconds after
+	// an aborted refresh's abort even when it has not settled.
 	await awaitCacheRefresh(chatId);
 	await ensureCompacted(
 		{
@@ -681,8 +703,10 @@ export async function handleChatInput(
 	// The turn is admitted and owns the chat, so the idle cache policy starts
 	// no new refresh. Clear its timer and wait until a refresh in flight has
 	// settled and recorded its usage: the turn's first request is sent only
-	// after that.
+	// after that. The wait ends 5 seconds after the abort even when the
+	// refresh has not settled. The turn now owns the chat, so the hold ends.
 	await cancelCacheIdle(chatId);
+	releaseIdleHold();
 
 	// MONEY CHANNEL (wave 4): one collector per request, fed by the agent's
 	// message_end events. Every model call's usage lands in the chat record's

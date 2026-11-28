@@ -294,6 +294,22 @@ describe("captureRequests", () => {
 		}
 	});
 
+	it("gives the same fingerprint whatever the key order of the headers and configuration values", async () => {
+		const id = "fingerprint-order-fixture";
+		let resolved = { auth: { apiKey: "k", headers: { "x-a": "1", "x-b": "2" }, baseUrl: "https://h" }, env: { A_VALUE: "1", B_VALUE: "2" } };
+		piModels().setProvider(createProvider({ id, models: [{ ...MODEL, provider: id }], auth: { apiKey: { name: "fixture", resolve: async () => resolved } }, api: { stream: faux.streamSimple, streamSimple: faux.streamSimple } }));
+		try {
+			const first = await credentialFingerprint(id);
+			assert.ok(first);
+			resolved = { auth: { baseUrl: "https://h", headers: { "x-b": "2", "x-a": "1" }, apiKey: "k" }, env: { B_VALUE: "2", A_VALUE: "1" } };
+			assert.equal(await credentialFingerprint(id), first, "reordered keys");
+			resolved = { auth: { apiKey: "k", headers: { "x-a": "1", "x-b": "3" }, baseUrl: "https://h" }, env: { A_VALUE: "1", B_VALUE: "2" } };
+			assert.notEqual(await credentialFingerprint(id), first, "a changed header value");
+		} finally {
+			piModels().deleteProvider(id);
+		}
+	});
+
 	it("a pending request is not readable; a finished reply with cache tokens publishes it", async () => {
 		const chatId = "capture-publish";
 		const { fn, streams, seen } = handStream();
@@ -826,6 +842,8 @@ describe("prefix reply validation", () => {
 		["a section whose only content is an empty fenced block", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 2 ? "```\n```" : "content")))])],
 		["a section whose only content is a bare fence", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 3 ? "~~~" : "content")))])],
 		["a section whose only content is a thematic break", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 0 ? "---\n" : "content")))])],
+		["a section whose only content is an HTML comment", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 1 ? "<!-- omitted -->" : "content")))])],
+		["a section whose only content is raw HTML", reply([fauxText(sections(SUMMARY_HEADINGS, (i) => (i === 2 ? "<div>\n</div>" : "content")))])],
 		["headings inside a fenced code block", reply([fauxText(`${learner}\nSee below.\n\n\`\`\`\n${sections([arc, plan, moment])}\n\`\`\`\n`)])],
 		["headings inside a tilde fence", reply([fauxText(`${learner}\nSee below.\n\n~~~~md\n${sections([arc, plan, moment])}\n~~~~\n`)])],
 		["a block-quoted heading", reply([fauxText(SUMMARY.replace(`${plan}\n`, `> ${plan}\n`))])],
@@ -852,6 +870,24 @@ describe("prefix reply validation", () => {
 		await ensureCompacted(deps, chatId);
 		assert.equal(calls.text.length, 0);
 		assert.ok(summaryOf(chatId).endsWith(SUMMARY));
+	});
+
+	it("a heading with a typographic apostrophe matches the required heading", async () => {
+		const text = SUMMARY.replace("learner's", "learner’s");
+		assert.notEqual(text, SUMMARY);
+		const { chatId, captured } = fixture("validation typographic apostrophe");
+		const { deps, calls } = depsFor(chatId, captured, {}, reply([fauxText(text)]));
+		await ensureCompacted(deps, chatId);
+		assert.equal(calls.text.length, 0);
+		assert.ok(summaryOf(chatId).endsWith(text));
+	});
+
+	it("a section with inline code beside an HTML comment holds readable text", async () => {
+		const text = sections(SUMMARY_HEADINGS, (i) => (i === 3 ? "`x + 1` <!-- note -->" : `Section ${i + 1} content.`));
+		const { chatId, captured } = fixture("validation inline code");
+		const { deps, calls } = depsFor(chatId, captured, {}, reply([fauxText(text)]));
+		await ensureCompacted(deps, chatId);
+		assert.equal(calls.text.length, 0);
 	});
 
 	it("a fenced block, a block quote or a level-3 heading stays inside a valid summary", async () => {
