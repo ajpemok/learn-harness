@@ -50,12 +50,39 @@ const API_RATE_PROVIDERS = new Map([
 	["xai-subscription", "xai"],
 ]);
 
+/** The newest model id in `ids` for a family name such as "opus". Only ids
+ * shaped `claude-<family>-<major>` or `claude-<family>-<major>-<minor>` with
+ * a one- or two-digit minor count, so dated ids are skipped. A missing minor
+ * reads as 0. The highest (major, minor) pair wins. Undefined when no id
+ * matches. */
+export function newestFamilyModel(family: string, ids: readonly string[]): string | undefined {
+	const escaped = family.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const pattern = new RegExp(`^claude-${escaped}-(\\d+)(?:-(\\d{1,2}))?$`);
+	let best: { id: string; major: number; minor: number } | undefined;
+	for (const id of ids) {
+		const match = pattern.exec(id);
+		if (!match) continue;
+		const major = Number(match[1]);
+		const minor = Number(match[2] ?? 0);
+		if (!best || major > best.major || (major === best.major && minor > best.minor)) best = { id, major, minor };
+	}
+	return best?.id;
+}
+
 /** Prices a subscription or CLI call at its API provider's rates. Only the
- * cold-turn extra cost uses this; billing totals keep callCost. */
+ * cold-turn extra cost uses this; billing totals keep callCost. Claude Code
+ * saves short names such as "opus"; a name that is not an Anthropic
+ * catalogue id is priced at the newest Anthropic model of that family. */
 function apiRateCost(call: Partial<CallUsage>, modelId: string): number | null {
 	const colon = modelId.indexOf(":");
-	const provider = colon < 0 ? undefined : API_RATE_PROVIDERS.get(modelId.slice(0, colon));
-	return provider ? callCost(call, `${provider}:${modelId.slice(colon + 1)}`) : null;
+	const route = modelId.slice(0, colon);
+	const provider = colon < 0 ? undefined : API_RATE_PROVIDERS.get(route);
+	if (!provider) return null;
+	let id: string | undefined = modelId.slice(colon + 1);
+	if (route === CLAUDE_CODE_PROVIDER && !piModels().getModel(provider, id)) {
+		id = newestFamilyModel(id, piModels().getModels(provider).map((model) => model.id));
+	}
+	return id === undefined ? null : callCost(call, `${provider}:${id}`);
 }
 
 export function sessionCost(record: Pick<ChatRecord, "turns" | "messages">) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { callCost, sessionCost } from "../src/server/pricing.ts";
+import { callCost, newestFamilyModel, sessionCost } from "../src/server/pricing.ts";
+import { sessionCost as foldSessionCost } from "../src/core/prices.ts";
 import type { CallUsage, ChatRecord, TurnUsage } from "../src/core/contracts.ts";
 import type { LhMessage } from "../src/core/native-messages.ts";
 
@@ -65,6 +66,26 @@ test("an earlier real turn must have read or written the cache in some step", ()
 	assert.equal(stats([turn([step()]), turn([step()]), warm()]).cache.eligibleTurns, 0, "the warm turn itself does not count");
 	const refresh = turn([step({ cacheReadTokens: 9_000 })], { kind: "cache-refresh" });
 	assert.equal(stats([turn([step()]), refresh, turn([step()])]).cache.eligibleTurns, 0, "refresh entries do not count as earlier cache use");
+});
+
+test("consecutive compaction entries break the chain once", () => {
+	const summaries = [turn([step({ cacheReadTokens: 9_000 })], { messageId: "m1" }), turn([step()], { messageId: "m2" })];
+	const markers = [marker("m1"), marker("m2")];
+	assert.equal(stats([warm(), ...summaries, cold()], markers).cache.eligibleTurns, 0);
+	assert.equal(stats([warm(), ...summaries, cold(), cold()], markers).cache.eligibleTurns, 1);
+});
+
+test("cache activity in a compaction entry does not count as earlier cache use", () => {
+	const summary = turn([step({ cacheReadTokens: 9_000, cacheWriteTokens: 1_000 })], { messageId: "marker" });
+	const result = stats([turn([step()]), summary, turn([step()]), cold()], [marker("marker")]).cache;
+	assert.equal(result.eligibleTurns, 0);
+});
+
+test("earlier cache evidence must be finite and above zero", () => {
+	for (const value of [Infinity, NaN, -1, 0]) {
+		assert.equal(stats([turn([step({ cacheReadTokens: value })]), cold()]).cache.eligibleTurns, 0, `read ${value}`);
+		assert.equal(stats([turn([step({ cacheWriteTokens: value })]), cold()]).cache.eligibleTurns, 0, `write ${value}`);
+	}
 });
 
 test("refresh entries between two real turns are skipped, not a break", () => {
@@ -133,11 +154,69 @@ test("extra cost is null when any cold turn cannot be priced", () => {
 		"one unpriced cold turn hides the total");
 });
 
-test("missing counts in the previous request count as zero", () => {
-	// Previous prompt: 9,000 + 1,000 = 10,000; this prompt: 9,500, all reusable.
-	const first = step({ cacheWriteTokens: 9_000 });
-	near(stats([warm({ inputTokens: undefined }), turn([first])]).cache.extraCost,
-		callCost(first, MODEL)! - callCost(step({ inputTokens: 0, cacheReadTokens: 9_500 }), MODEL)!);
+test("a missing count in the previous request leaves the cold turn unpriced", () => {
+	for (const field of ["inputTokens", "cacheReadTokens", "cacheWriteTokens"] as const) {
+		const result = stats([warm({ [field]: undefined }), cold()]).cache;
+		assert.equal(result.eligibleTurns, 1, field);
+		assert.equal(result.coldTurns, 1, field);
+		assert.equal(result.extraCost, null, field);
+	}
+});
+
+test("a previous real turn with no steps leaves the cold turn unpriced", () => {
+	const result = stats([warm(), turn([]), cold()]).cache;
+	assert.equal(result.eligibleTurns, 1);
+	assert.equal(result.coldTurns, 1);
+	assert.equal(result.extraCost, null);
+});
+
+test("a count that is not a whole number leaves the cold turn unpriced", () => {
+	const cases: [string, TurnUsage[]][] = [
+		["previous inputTokens", [warm({ inputTokens: 500.5 }), cold()]],
+		["previous cacheReadTokens", [warm({ cacheReadTokens: 9_000.5 }), cold()]],
+		["previous cacheWriteTokens", [warm({ cacheWriteTokens: 1_000.5 }), cold()]],
+		["first inputTokens", [warm(), cold({ inputTokens: 500.5 })]],
+		["first cacheWriteTokens", [warm(), cold({ cacheWriteTokens: 9_000.5 })]],
+		["first cacheWrite1hTokens", [warm(), cold({ cacheWrite1hTokens: 0.5 })]],
+		["first unsafe integer", [warm(), cold({ inputTokens: 2 ** 53 })]],
+	];
+	for (const [label, turns] of cases) {
+		const result = stats(turns).cache;
+		assert.equal(result.coldTurns, 1, label);
+		assert.equal(result.extraCost, null, label);
+	}
+});
+
+test("with whole-number counts the counterfactual prompt total equals the actual one", () => {
+	const calls: Partial<CallUsage>[] = [];
+	const record = (usage: Partial<CallUsage>) => { calls.push(usage); return 0; };
+	const previous = turn([step({ inputTokens: 1_234, cacheReadTokens: 56_789, cacheWriteTokens: 4_321 })]);
+	const first = step({ inputTokens: 98_765, cacheWriteTokens: 43_210, cacheWrite1hTokens: 12_345 });
+	foldSessionCost({ turns: [previous, turn([first])], messages: [] }, () => null, record);
+	assert.equal(calls.length, 2, "the actual and the counterfactual call");
+	const [actual, counterfactual] = calls.map((call) => call.inputTokens! + call.cacheReadTokens! + call.cacheWriteTokens!);
+	assert.equal(counterfactual, actual);
+	assert.notDeepEqual(calls[1], calls[0], "tokens moved between buckets");
+});
+
+test("the actual and counterfactual prices use the same rate tier", () => {
+	// Haiku 5.5 base: $0.10 input, $0.125 write, $0.01 read per million;
+	// above 100,000 prompt tokens: $0.50 input, $0.625 write, $0.05 read.
+	const tiered = "anthropic:claude-haiku-5-5";
+	const previous = { ...turn([step({ inputTokens: 0, cacheReadTokens: 150_000 })]), model: tiered };
+	const first = step({ inputTokens: 1_000, cacheWriteTokens: 150_000 });
+	const result = stats([previous, { ...turn([first]), model: tiered }]).cache;
+	near(result.extraCost, (150_000 * 0.625 - 150_000 * 0.05) / 1e6);
+	near(result.extraCost, callCost(first, tiered)! - callCost(step({ inputTokens: 1_000, cacheReadTokens: 150_000 }), tiered)!);
+});
+
+test("a cold first step without the one-hour split is priced only when it has no cache writes", () => {
+	const missing = stats([warm(), cold({ cacheWrite1hTokens: undefined })]).cache;
+	assert.equal(missing.coldTurns, 1);
+	assert.equal(missing.extraCost, null, "Sonnet 4.5 writes are not twice the input rate, so the split matters");
+	const noWrites = step({ inputTokens: 9_500, cacheWrite1hTokens: undefined });
+	near(stats([warm(), turn([noWrites])]).cache.extraCost,
+		callCost(noWrites, MODEL)! - callCost(step({ inputTokens: 0, cacheReadTokens: 9_500 }), MODEL)!);
 });
 
 test("subscription and CLI cold turns are priced at API rates without changing billing totals", () => {
@@ -167,12 +246,36 @@ test("subscription and CLI cold turns are priced at API rates without changing b
 });
 
 test("routes without an API mapping or catalogue entry stay unpriced", () => {
-	for (const model of ["github-copilot-subscription:gpt-5", "custom:gpt-5", "claude-code:sonnet", "chatgpt:no-such-model"]) {
+	for (const model of ["github-copilot-subscription:gpt-5", "custom:gpt-5", "claude-code:no-such-family", "chatgpt:no-such-model"]) {
 		const result = stats([warm(), cold()].map((entry) => ({ ...entry, model }))).cache;
 		assert.equal(result.coldTurns, 1, model);
 		assert.equal(result.extraCost, null, model);
 		assert.equal(result.apiRateEstimate, false, model);
 	}
+});
+
+test("a Claude Code short name selects the newest model id of its family", () => {
+	const ids = ["claude-opus-4-5", "claude-opus-4-5-20251101", "claude-opus-4-12", "claude-opus-5", "claude-opus-5-1",
+		"claude-sonnet-4", "claude-sonnet-3-9", "claude-haiku-4-5-20251001"];
+	assert.equal(newestFamilyModel("opus", ids), "claude-opus-5-1");
+	assert.equal(newestFamilyModel("sonnet", ids), "claude-sonnet-4", "a major-only id reads as minor 0");
+	assert.equal(newestFamilyModel("haiku", ids), undefined, "dated ids are skipped");
+	assert.equal(newestFamilyModel("fable", ids), undefined, "an unknown family");
+	assert.equal(newestFamilyModel("opus", ["claude-opus-4-12", "claude-opus-4-9"]), "claude-opus-4-12", "minor versions compare as numbers");
+});
+
+test("a Claude Code short name is priced at API rates as the newest catalogue model of its family", () => {
+	const turns = [warm(), cold()].map((entry) => ({ ...entry, model: "claude-code:opus" }));
+	const cli = stats(turns);
+	const api = stats(turns.map((entry) => ({ ...entry, model: "anthropic:claude-opus-5-5" })));
+	assert.equal(cli.cache.coldTurns, 1);
+	assert.notEqual(api.cache.extraCost, null);
+	near(cli.cache.extraCost, api.cache.extraCost!);
+	assert.equal(cli.cache.apiRateEstimate, true);
+	assert.equal(cli.cost, 0);
+	assert.equal(cli.unpriced, 2);
+	assert.equal(cli.subscription, undefined);
+	assert.deepEqual(cli.turnCosts, Object.fromEntries(turns.map((entry) => [entry.id, null])));
 });
 
 test("refresh entries are counted and priced, add to cost, and never count as unpriced or subscription turns", () => {

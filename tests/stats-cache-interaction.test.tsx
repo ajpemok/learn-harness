@@ -6,6 +6,10 @@ import { parseHTML } from "linkedom";
 import { StatsBar } from "../components/stats-bar.tsx";
 import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
 import type { ModelCatalogResponse, SessionPricing, TurnUsage } from "../src/core/index.ts";
+import type { ChatRecord } from "../src/core/contracts.ts";
+import type { LhMessage } from "../src/core/native-messages.ts";
+import { callCost, sessionCost } from "../src/server/pricing.ts";
+import { formatUsd } from "../components/usage-format.ts";
 
 (globalThis as Record<string, unknown>).React = React;
 const dom = parseHTML("<html><body></body></html>");
@@ -121,6 +125,56 @@ test("cold cache and refresh rows sit below the hit rate, follow their visibilit
 
 		await act(async () => render(undefined));
 		for (const id of ["stats-cold-turns", "stats-cold-extra-cost", "stats-cache-refreshes"]) assert.equal(row(id), null, `${id} without pricing`);
+	} finally {
+		await act(async () => root.unmount()); host.remove(); globalThis.fetch = originalFetch;
+	}
+});
+
+test("the cost shows dollars when only refresh entries are priced", async () => {
+	const originalFetch = globalThis.fetch;
+	const catalog: ModelCatalogResponse = { models: [], providers: [], defaults: null,
+		slots: { strong: null, cheap: null, vision: null }, rolePins: {} as ModelCatalogResponse["rolePins"] };
+	globalThis.fetch = async (input) => {
+		if (input === "/api/models") return Response.json(catalog);
+		if (input === "/api/settings") return Response.json({ settings: { models: {} } });
+		if (input === "/api/chats/fixture") return Response.json({ settings: {} });
+		throw new Error(`unexpected fixture request ${String(input)}`);
+	};
+	const host = document.createElement("div"); document.body.append(host);
+	const root = createRoot(host);
+	const MODEL = "anthropic:claude-sonnet-4-5";
+	const call = { inputTokens: 100, outputTokens: 10, cacheReadTokens: 900, cacheWriteTokens: 0, cacheWrite1hTokens: 0, reasoningTokens: 0 };
+	const entry = (id: string, over: Partial<TurnUsage> = {}): TurnUsage => ({
+		id, messageId: id, at: "2026-11-29T00:00:00Z", model: MODEL, steps: [call], ...over,
+	});
+	const marker = (id: string): LhMessage => ({ id, role: "custom", customType: "compaction", content: "", display: true, timestamp: 0 }) as LhMessage;
+	const render = (turns: TurnUsage[], messages: LhMessage[] = []) => {
+		const pricing = sessionCost({ turns, messages } as Pick<ChatRecord, "turns" | "messages">);
+		root.render(<InteractionLayersProvider><StatsBar chatId="fixture" turns={turns} contextTokens={42_000} pricing={pricing} /></InteractionLayersProvider>);
+	};
+	const row = (id: string) => host.querySelector(`[data-testid="${id}"]`)?.textContent ?? null;
+	const one = callCost(call, MODEL)!;
+	try {
+		await act(async () => render([entry("refresh", { kind: "cache-refresh" })]));
+		await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="stats-summary"]')!.click());
+		assert.equal(row("stats-cost"), formatUsd(one), "a refresh-only log");
+		assert.equal(row("stats-cache-refreshes"), `Cache refreshes1 · ${formatUsd(one)}`);
+		assert.equal(host.querySelectorAll("li").length, 0, "refreshes are not turns");
+		assert.equal(row("stats-cold-turns"), null);
+
+		await act(async () => render([entry("r1", { kind: "cache-refresh" }), entry("r2", { kind: "cache-refresh", model: "unknown:model" })]));
+		assert.equal(row("stats-cost"), formatUsd(one), "one priced refresh beside an unpriced one");
+		assert.equal(row("stats-cache-refreshes"), "Cache refreshes2");
+
+		await act(async () => render([entry("summary")], [marker("summary")]));
+		assert.equal(row("stats-cost"), formatUsd(one), "a compaction-only log");
+		assert.equal(host.querySelectorAll("li").length, 1);
+		for (const id of ["stats-cold-turns", "stats-cold-extra-cost", "stats-cache-refreshes"]) assert.equal(row(id), null, id);
+
+		await act(async () => render([entry("plan", { model: "chatgpt:gpt-5" }), entry("refresh", { kind: "cache-refresh" })]));
+		assert.equal(row("stats-cost"), `${formatUsd(one)} + ChatGPT`, "a subscription session with a priced refresh");
+		assert.equal(row("stats-cache-refreshes"), `Cache refreshes1 · ${formatUsd(one)}`);
+		assert.equal(host.querySelectorAll("li").length, 1);
 	} finally {
 		await act(async () => root.unmount()); host.remove(); globalThis.fetch = originalFetch;
 	}

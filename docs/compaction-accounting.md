@@ -22,9 +22,9 @@ Output is excluded; one-hour writes are a subset of writes and are not counted t
 
 ### Cold Cache Turns and Cache Refreshes
 
-Expanded Session stats shows three further rows below **Cache hit rate**. The server derives them from the turn log in [`sessionCost`](../src/core/prices.ts).
+Expanded Session stats shows three further rows below **Cache hit rate**. The server derives them from the turn log in [`sessionCost`](../src/core/prices.ts). Each row has its own visibility rule, so each can appear without the cache hit rate row and the cache hit rate row can appear without them.
 
-The fold sorts the log into three kinds of entry. A refresh entry has `kind: "cache-refresh"` and records one call that replays the session's last request to keep the provider's prompt cache alive. A compaction entry belongs to a compaction marker. Every other entry is a real turn.
+The fold reads the log in order and sorts it into three kinds of entry. A refresh entry has `kind: "cache-refresh"` and records one call that replays the session's last request to keep the provider's prompt cache alive. A compaction entry belongs to a compaction marker. Every other entry is a real turn.
 
 **Cold cache turns** reads `cold of eligible`. A real turn is eligible when all of the following hold:
 
@@ -32,17 +32,26 @@ The fold sorts the log into three kinds of entry. A refresh entry has `kind: "ca
 - It uses the same model as the previous real turn.
 - No compaction entry sits between the previous real turn and it.
 - Its first call reports fresh input, cache reads and cache writes as valid counts.
-- An earlier real turn read from or wrote to the cache.
+- An earlier real turn recorded a finite cache read or cache write above zero. Cache activity in a compaction or refresh entry does not count.
 
 An eligible turn is cold when its first call read nothing from the cache. Refresh entries between two real turns do not affect eligibility. The row appears once a session has an eligible turn.
 
 **Extra cost** estimates what the cold turns cost beyond a warm start. For each cold turn, the shared prompt is the smaller of the previous real turn's last request and this turn's first request, each counted as fresh input plus cache reads plus cache writes. The fold reprices the first call as if the shared prompt had been read from the cache. Those tokens come out of cache writes first and then out of fresh input, and the one-hour write share shrinks in proportion. The extra cost is the actual price minus that price, and never below zero. The row appears when at least one cold turn exists and every cold turn could be priced.
 
-Subscription and CLI models have no API dollar estimate. For this row only, the fold prices them at the same model id under the API provider: ChatGPT as OpenAI, Claude Code as Anthropic and Grok as xAI. The row then reads `at API rates`. GitHub Copilot and custom providers have no such mapping. A mapped id that is missing from the catalogue stays unpriced. Claude Code records aliases such as `opus`, which are not catalogue ids, so its turns usually stay unpriced here. This estimate does not change the session total, the unpriced count or the subscription labels.
+A cold turn stays counted but has no extra cost in any of these cases, and the row is then hidden:
 
-**Cache refreshes** reads the number of refresh entries and, when all are priced, their summed cost. Priced refresh entries add to the session total. They do not count as turns, as unpriced turns or as subscription usage, and they are left out of the cache hit rate, the context meter and the Turns list.
+- The previous real turn has no calls.
+- The previous real turn's last request is missing its fresh input, cache read or cache write count. A missing count is unknown, not zero.
+- A count used in the calculation is not a whole number. This covers the three counts of the previous request and the fresh input, cache read, cache write and one-hour write counts of the cold first call. With whole numbers the repriced call has exactly the same prompt total as the actual call, so both prices use the same rate tier.
+- Neither the ordinary pricer nor the API-rate pricer can price both versions of the first call.
 
-These rows describe observed billing only. A cold first call can have causes other than cache expiry, such as a changed system prompt or tool list, or a request routed to another provider server. The extra cost assumes the whole shared prompt was reusable, so it can overstate what a warm cache would have saved.
+Subscription and CLI models have no API dollar estimate. For this row only, the fold prices them at the same model id under the API provider: ChatGPT as OpenAI, Claude Code as Anthropic and Grok as xAI. The row then reads `at API rates`. GitHub Copilot and custom providers have no such mapping. A mapped id that is missing from the catalogue stays unpriced. This estimate does not change the session total, the unpriced count or the subscription labels.
+
+Claude Code records short names such as `opus`, `sonnet`, `haiku` and `fable`. When the recorded name is not an Anthropic catalogue id, the fold reads it as a family name and uses the newest Anthropic catalogue model of that family. Only ids shaped `claude-<family>-<major>` or `claude-<family>-<major>-<minor>` count, so dated ids are skipped, and a missing minor version counts as 0. The highest major and minor pair wins. A family with no matching id stays unpriced. The CLI may run an older model than the newest one in the catalogue, so this estimate can be wrong.
+
+**Cache refreshes** reads the number of refresh entries and, when all are priced, their summed cost. Priced refresh entries add to the session total, and the total shows dollars when at least one real turn or one refresh entry is priced. They do not count as turns, as unpriced turns or as subscription usage, and they are left out of the cache hit rate, the context meter and the Turns list.
+
+**Cold cache turns** and **Cache refreshes** report recorded usage. **Extra cost** is a counterfactual estimate, not a recorded charge. On subscription and CLI turns it uses API rates although no API charge was recorded. A cold first call can have causes other than cache expiry, such as a changed system prompt or tool list, or a request routed to another provider server. The extra cost assumes the whole shared prompt was reusable, so it can overstate what a warm cache would have saved.
 
 ## Prompt-cache retention
 

@@ -92,13 +92,14 @@ export function StatsBar({
 	// list below covers real turns.
 	const realTurns = useMemo(() => turns.filter((turn) => !isCacheRefresh(turn)), [turns]);
 	const { cost = 0, unpriced = realTurns.length, subscription = 0 } = pricing ?? {};
-	// Honest cost: show dollars only when at least one turn priced;
-	// otherwise "—" (never a fake $0.0000).
+	// Honest cost: show dollars only when at least one real turn or one
+	// refresh entry priced; otherwise "—" (never a fake $0.0000).
 	const pricedCount = realTurns.length - unpriced - subscription;
+	const pricedRefresh = turns.some((turn) => isCacheRefresh(turn) && (pricing?.turnCosts[turn.id] ?? null) !== null);
 	const providers = pricing?.subscriptionProviders ?? subscriptionLabels(realTurns.map((turn) => turn.model));
 	const cliBilled = realTurns.some((turn) => turn.model.startsWith(`${CLAUDE_CODE_PROVIDER}:`));
 	const cache = pricing?.cache;
-	const costLabel = planCostLabel(pricedCount > 0 ? cost : null, cliBilled ? [...providers, "CLI"] : providers);
+	const costLabel = planCostLabel(pricedCount > 0 || pricedRefresh ? cost : null, cliBilled ? [...providers, "CLI"] : providers);
 
 	return (
 		<div
