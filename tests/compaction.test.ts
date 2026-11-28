@@ -550,4 +550,9 @@ describe("tutor citations leaving the record", () => {
 		assert.ok(text.includes("[LEARNER] see \n\n> Tutor quote:\n> x y"));
 		assert.ok(!text.includes("lh-citation:"));
 	});
+
+	it("serializes a learner message with an attached image as its text and an image note", () => {
+		const text = serializeForSummary([newUserMessage("here is my working", [{ type: "image", data: "AAAA", mimeType: "image/png" }])]);
+		assert.equal(text, "[LEARNER] here is my working\n[image]");
+	});
 });

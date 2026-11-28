@@ -332,7 +332,14 @@ export function serializeForSummary(messages: readonly LhMessage[]): string {
 	for (const m of messages) {
 		const role = (m as { role?: string }).role;
 		if (role === "user") {
-			lines.push(`[LEARNER] ${citationsToReadableText((m as { content: string }).content)}`);
+			// A learner message with attached images stores its content as
+			// blocks. Keep the text and name each image, which the text
+			// summary cannot show.
+			const content = (m as { content: string | Array<{ type: string; text?: string }> }).content;
+			const text = typeof content === "string"
+				? content
+				: content.map((block) => (block.type === "text" ? block.text ?? "" : "[image]")).join("\n");
+			lines.push(`[LEARNER] ${citationsToReadableText(text)}`);
 		} else if (role === "assistant") {
 			const assistant = m as AssistantMessage;
 			const blocks: string[] = [];
