@@ -63,12 +63,15 @@ import { PromptSegmentDialog, type PromptDeleteOutcome, type PromptSaveOutcome }
 import { PromptSegmentRow, promptSegmentName } from "./prompt-segment-row";
 import type React from "react";
 import {
+	CACHE_WARMING_WINDOW_MINUTES_MAX,
+	CACHE_WARMING_WINDOW_MINUTES_MIN,
 	COMPACTION_THRESHOLD_FLOOR,
 	MODEL_SLOTS,
 	SEARCH_ENGINES,
 	resolveSettings,
 	isFileAccessFolder,
 	type AgentSettings,
+	type CacheWarmingSettings,
 	type CompactionSettings,
 	type GraphSettings,
 	type ModelSlotName,
@@ -367,10 +370,12 @@ export function AgentSection({
 	models,
 	graph,
 	compaction,
+	cacheWarming,
 	onSectionChange,
 	onDeletePromptOverride,
 	onModelsChange,
 	onCompactionChange,
+	onCacheWarmingChange,
 }: {
 	agent: AgentSettings | undefined;
 	fileAccessError?: string | null;
@@ -383,6 +388,8 @@ export function AgentSection({
 	/** The `compaction` section — its own PUT (the threshold is engine
 	 *  behavior, not an agent-section key; owner round 14, Agent tab). */
 	compaction: CompactionSettings | undefined;
+	/** The `cacheWarming` section, with its own PUT. */
+	cacheWarming: CacheWarmingSettings | undefined;
 	/** Writes the composed WHOLE agent section (replace-PUT discipline). */
 	onSectionChange: (next: AgentSettings, confirms?: (stored: AgentSettings) => boolean) => boolean | Promise<boolean>;
 	/** Order the override DELETE against Settings' full-record acknowledgements. */
@@ -391,6 +398,8 @@ export function AgentSection({
 	onModelsChange: (next: ModelsSettings) => void;
 	/** Writes the whole compaction section (replace-PUT discipline). */
 	onCompactionChange: (next: CompactionSettings) => boolean | Promise<boolean>;
+	/** Writes the whole cacheWarming section (replace-PUT discipline). */
+	onCacheWarmingChange: (next: CacheWarmingSettings) => boolean | Promise<boolean>;
 }) {
 	const { catalog: body, failed: catalogFailed, refresh: refreshCatalog } = useModelCatalog();
 	const catalog = body?.models;
@@ -598,6 +607,9 @@ export function AgentSection({
 	const resolvedCompaction = resolveSettings(
 		compaction === undefined ? null : { version: 1, compaction },
 	).compaction;
+	const resolvedCacheWarming = resolveSettings(
+		cacheWarming === undefined ? null : { version: 1, cacheWarming },
+	).cacheWarming;
 
 	return (
 		<>
@@ -965,6 +977,73 @@ export function AgentSection({
 						label="Include reasoning in token estimates (OpenAI Responses only)"
 						checked={resolvedCompaction.includeReasoning}
 						onChange={(includeReasoning) => onCompactionChange({ ...compaction, includeReasoning })}
+					/>
+				</SettingsRow>
+				<SettingsRow label="Keep Prompt Cache Warm While Idle">
+					<Toggle
+						label="Keep Prompt Cache Warm While Idle"
+						testid="toggle-cache-warming"
+						checked={resolvedCacheWarming.enabled}
+						onChange={(enabled) => void onCacheWarmingChange({ ...cacheWarming, enabled })}
+					/>
+				</SettingsRow>
+				<SettingsRow
+					label="Keep Warm For (Minutes)"
+					hint={`${resolvedCacheWarming.windowMinutes} min`}
+					dimmed={!resolvedCacheWarming.enabled}
+				>
+					<CommitInput
+						type="number"
+						value={String(cacheWarming?.windowMinutes ?? "")}
+						placeholder={String(resolvedCacheWarming.windowMinutes)}
+						ariaLabel="keep warm for minutes"
+						testid="input-cache-warming-window"
+						disabled={!resolvedCacheWarming.enabled}
+						min={CACHE_WARMING_WINDOW_MINUTES_MIN}
+						max={CACHE_WARMING_WINDOW_MINUTES_MAX}
+						step={1}
+						onCommit={(v) => {
+							// Empty = factory default.
+							if (v === "") return onCacheWarmingChange({ ...cacheWarming, windowMinutes: undefined });
+							const n = Number(v);
+							if (!Number.isFinite(n)) return false; // bad input: no write
+							// Mirror the server bounds.
+							const windowMinutes = Math.min(Math.max(Math.round(n), CACHE_WARMING_WINDOW_MINUTES_MIN), CACHE_WARMING_WINDOW_MINUTES_MAX);
+							return onCacheWarmingChange({ ...cacheWarming, windowMinutes });
+						}}
+					/>
+				</SettingsRow>
+				<SettingsRow label="Compact Before Cache Expires">
+					<Toggle
+						label="Compact Before Cache Expires"
+						testid="toggle-idle-compaction"
+						checked={resolvedCompaction.idleCompaction}
+						onChange={(idleCompaction) => onCompactionChange({ ...compaction, idleCompaction })}
+					/>
+				</SettingsRow>
+				<SettingsRow
+					label="Idle Compaction Threshold"
+					hint={`${resolvedCompaction.idleThresholdTokens} tok`}
+					dimmed={!resolvedCompaction.idleCompaction}
+				>
+					<CommitInput
+						type="number"
+						value={String(compaction?.idleThresholdTokens ?? "")}
+						placeholder={String(resolvedCompaction.idleThresholdTokens)}
+						ariaLabel="idle compaction threshold"
+						testid="input-idle-compaction-threshold"
+						disabled={!resolvedCompaction.idleCompaction}
+						onCommit={(v) => {
+							// Empty = factory default.
+							if (v === "") return onCompactionChange({ ...compaction, idleThresholdTokens: undefined });
+							const n = Number(v);
+							if (!Number.isFinite(n) || n <= 0) return false; // bad input: no write
+							// Mirror the server floor.
+							return onCompactionChange({
+								...compaction,
+								idleThresholdTokens: Math.max(COMPACTION_THRESHOLD_FLOOR, Math.round(n)),
+							});
+						}}
 					/>
 				</SettingsRow>
 			</SettingsGroup>

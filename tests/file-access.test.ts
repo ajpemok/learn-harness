@@ -311,7 +311,7 @@ describe("settings parsing and UI", () => {
 		assert.deepEqual(composeFileRestriction(on, false).fileAccess, { restricted: false, folders: ["~/Study"] });
 	});
 	it("SSR makes OFF, empty ON, editable folders and fail-closed errors explicit", () => {
-		const render = (agent?: Parameters<typeof AgentSection>[0]["agent"], fileAccessError?: string) => renderToStaticMarkup(React.createElement(AgentSection, { agent, fileAccessError, models: undefined, graph: undefined, compaction: undefined, onSectionChange: () => true, onModelsChange: () => {}, onCompactionChange: () => true }));
+		const render = (agent?: Parameters<typeof AgentSection>[0]["agent"], fileAccessError?: string) => renderToStaticMarkup(React.createElement(AgentSection, { agent, fileAccessError, models: undefined, graph: undefined, compaction: undefined, cacheWarming: undefined, onSectionChange: () => true, onModelsChange: () => {}, onCompactionChange: () => true, onCacheWarmingChange: () => true }));
 		const off = render();
 		assert.match(off, /Broad local source access/);
 		assert.match(off, /aria-checked="false"[^>]*aria-label="Restrict to listed folders"/);

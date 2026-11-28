@@ -36,6 +36,7 @@ import {
 	type FactorySettings,
 	type GeneralSettings,
 	type DictationSettings,
+	type CacheWarmingSettings,
 	type CompactionSettings,
 	type CustomModel,
 	type CustomModelOverride,
@@ -99,6 +100,9 @@ export interface EffectiveSettings {
 	/** Compaction (owner round 14): resolved concrete — absent record
 	 *  section resolves to the factory 150k. */
 	compaction: Required<CompactionSettings>;
+	/** Idle prompt cache warming, resolved concrete: off and 30 minutes when
+	 *  the record has no section. */
+	cacheWarming: Required<CacheWarmingSettings>;
 	/** Custom endpoint, resolved concrete: baseUrl defaults "", models and
 	 *  user pins default to empty. */
 	customProvider: { baseUrl: string; models: CustomModel[]; overrides: Record<string, CustomModelOverride>; manualModels: string[] };
@@ -247,6 +251,12 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 		compaction: {
 			thresholdTokens: record?.compaction?.thresholdTokens ?? FACTORY_SETTINGS.compaction.thresholdTokens,
 			includeReasoning: record?.compaction?.includeReasoning ?? FACTORY_SETTINGS.compaction.includeReasoning,
+			idleCompaction: record?.compaction?.idleCompaction ?? FACTORY_SETTINGS.compaction.idleCompaction,
+			idleThresholdTokens: record?.compaction?.idleThresholdTokens ?? FACTORY_SETTINGS.compaction.idleThresholdTokens,
+		},
+		cacheWarming: {
+			enabled: record?.cacheWarming?.enabled ?? FACTORY_SETTINGS.cacheWarming.enabled,
+			windowMinutes: record?.cacheWarming?.windowMinutes ?? FACTORY_SETTINGS.cacheWarming.windowMinutes,
 		},
 		customProvider: {
 			baseUrl: record?.customProvider?.baseUrl ?? "",
