@@ -59,6 +59,7 @@ import { hasProbeDone, hasUnresolvedQuestion, pendingPluginQuestionOf, pluginQue
 import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight } from "./compaction.ts";
+import { captureRequests, lastRequestOf } from "./last-request.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
 import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
 import { emit } from "../core/events.ts";
@@ -335,9 +336,11 @@ export async function handleChatInput(
 	};
 	let conversationEngine: PiEngine;
 	let compactionEngine: PiEngine;
+	let textSummaryEngine: PiEngine;
 	try {
 		conversationEngine = piEngineForSpec(conversation, () => callPurpose.background, lifecycle, retentionForSlot("strong"));
 		compactionEngine = piEngineForSpec(conversation, true, undefined, retentionForSlot("strong"));
+		textSummaryEngine = piEngineForSpec(conversation, true, undefined, () => "none");
 	}
 	catch { return Response.json({ error: conversation.provider === "chatgpt" ? chatGPTStreamError("model catalog") : isSubscriptionProvider(conversation.provider) ? nativeSubscriptionError(conversation.provider, "model catalog") : "The selected model is unavailable." }, { status: 503 }); }
 	const capturedPolicy = submissionImagePolicyKey(conversationEngine);
@@ -387,6 +390,9 @@ export async function handleChatInput(
 		{
 			chatStore: stores.chatStore,
 			engine: compactionEngine,
+			textSummaryEngine,
+			cacheRetention: retentionForSlot("strong"),
+			lastRequest: () => lastRequestOf(chatId),
 			canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(conversation.provider),
 			modelId: modelIdForCompaction,
 			kind: record.kind === "practice" ? "practice" : hasProbeDone(record.messages) ? "teach" : "probe",
@@ -644,8 +650,11 @@ export async function handleChatInput(
 	// BYOK (owner, 2026-09-22): the conversation chain was resolved by the
 	// turn gate above (chat.model override → strong slot → refused) — the
 	// engine build is pure from here; thinking levels clamp natively.
-	// (Built once above the compaction gate; reused verbatim.)
-	const engine = conversationEngine;
+	// (Built once above the compaction gate.) The agent's stream function also
+	// records each request it sends, so compaction can reuse the cached prefix.
+	// The capture sits outside the engine's own stream function, so a replay
+	// through an engine repeats the writing context and retention steps.
+	const engine: PiEngine = { ...conversationEngine, streamFn: captureRequests(chatId, conversationEngine.streamFn) };
 	// Provider-qualified stamp (model slots wave): matches the price table's
 	// provider:id keys.
 	const modelId = `${engine.model.provider}:${engine.model.id}`;
@@ -928,13 +937,20 @@ export async function handleChatInput(
 						const spec = resolveConversationSpec(stores.chatStore.getChat(chatId)?.settings, fresh.models.strong);
 						if (!spec || !connectionBackgroundAllowed(spec.provider)) return null;
 						let kickEngine: PiEngine;
-						try { kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong")); } catch { return null; }
+						let kickTextEngine: PiEngine;
+						try {
+							kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong"));
+							kickTextEngine = piEngineForSpec(spec, true, undefined, () => "none");
+						} catch { return null; }
 						const kickModelId = `${kickEngine.model.provider}:${kickEngine.model.id}`;
 						const freshRecord = stores.chatStore.getChat(chatId);
 						if (!freshRecord) return null;
 						return {
 							chatStore: stores.chatStore,
 							engine: kickEngine,
+							textSummaryEngine: kickTextEngine,
+							cacheRetention: retentionForSlot("strong"),
+							lastRequest: () => lastRequestOf(chatId),
 							canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
 							modelId: kickModelId,
 							kind: freshRecord.kind === "practice" ? "practice" : hasProbeDone(freshRecord.messages) ? "teach" : "probe",

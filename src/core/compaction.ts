@@ -386,6 +386,32 @@ export function planTreeToText(tree: PlanTree | undefined, messages: readonly Lh
 	return lines.join("\n");
 }
 
+/** The summary's required sections, shared by both summary requests so
+ * their wording cannot drift. `moment` opens the last section: the text
+ * request says where in the transcript the moment sits, the prefix request
+ * does not. */
+function summarySections(planTreeText: string | null, moment: string): string {
+	const planSection = planTreeText ?? "No plan tree exists in this session (nothing was persisted).";
+	return `Write the summary with EXACTLY these sections, in this order:
+
+## The learner's understanding
+The most detailed picture you can give of what this learner knows and how that EVOLVED across the session: what they answered and how well (quiz outcomes, correct reasoning, mistakes), their stated or displayed confidence, misconceptions that surfaced, which were corrected and which still stand. This section carries the most weight — future teaching decisions hang on it.
+
+## The teaching arc
+How the session progressed: what was covered and in what order, which explanations landed and which didn't, how the learner responded, where the momentum went. Include probe-phase findings if present.
+
+## The plan dependency tree
+Reproduce the session's current plan tree verbatim from the structure below — do not drop nodes, edges, or statuses.
+
+${planSection}
+
+## The current moment
+${moment}: any question or problem awaiting the learner's answer, any commitment the agent has made that a later turn must honor, and the immediate next step.`;
+}
+
+const SUMMARY_RULES =
+	"Rules: no praise, no filler, no speculation beyond the transcript. Every claim about the learner must be traceable to what they actually said or answered. Keep every identifier (proposition ids, node ids, file paths) exact.";
+
 /**
  * The summarizer prompt. The summary's REQUIRED SHAPE (owner rulings):
  * the learner's understanding AND its evolution, the teaching arc, the
@@ -401,29 +427,30 @@ export function buildCompactionPrompt(input: {
 	/** The session kind (wording: tutor vs practice agent). */
 	kind: "teach" | "practice" | "probe";
 }): string {
-	const planSection =
-		input.planTreeText ?? "No plan tree exists in this session (nothing was persisted).";
 	return `You are compacting the earlier part of a tutoring session — writing the summary your future self will read INSTEAD of that transcript. Everything before the cut is replaced by what you write; everything after stays verbatim. The learner's transcript below labels the learner as [LEARNER], the tutoring agent as [TUTOR], tool traffic as [RESULT …]/[SYSTEM NOTE].
 
-Write the summary with EXACTLY these sections, in this order:
+${summarySections(input.planTreeText, "What is happening RIGHT NOW at the cut")}
 
-## The learner's understanding
-The most detailed picture you can give of what this learner knows and how that EVOLVED across the session: what they answered and how well (quiz outcomes, correct reasoning, mistakes), their stated or displayed confidence, misconceptions that surfaced, which were corrected and which still stand. This section carries the most weight — future teaching decisions hang on it.
-
-## The teaching arc
-How the session progressed: what was covered and in what order, which explanations landed and which didn't, how the learner responded, where the momentum went. Include probe-phase findings if present.
-
-## The plan dependency tree
-Reproduce the session's current plan tree verbatim from the structure below — do not drop nodes, edges, or statuses.
-
-${planSection}
-
-## The current moment
-What is happening RIGHT NOW at the cut: any question or problem awaiting the learner's answer, any commitment the agent has made that a later turn must honor, and the immediate next step.
-
-Rules: no praise, no filler, no speculation beyond the transcript. Every claim about the learner must be traceable to what they actually said or answered. Keep every identifier (proposition ids, node ids, file paths) exact.
+${SUMMARY_RULES}
 
 TRANSCRIPT TO SUMMARIZE:
 
 ${input.spanText}`;
+}
+
+/** The final user message of a summary request sent on the conversation's
+ * own cached prefix. The model has the conversation above it, so the
+ * instruction carries no transcript; the sections and rules match
+ * buildCompactionPrompt. */
+export function buildPrefixCompactionInstruction(input: {
+	/** The plan tree rendered (planTreeToText) or null. */
+	planTreeText: string | null;
+	/** The session kind, as for buildCompactionPrompt. */
+	kind: "teach" | "practice" | "probe";
+}): string {
+	return `Pause the lesson. Do not call a tool and do not address the learner. You are compacting this session: write the summary your future self will read INSTEAD of the conversation above. Your summary replaces everything above except the most recent messages, which stay verbatim after it.
+
+${summarySections(input.planTreeText, "What is happening RIGHT NOW")}
+
+${SUMMARY_RULES}`;
 }
