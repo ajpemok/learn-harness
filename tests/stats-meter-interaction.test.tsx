@@ -29,7 +29,7 @@ test("meter keeps its measured numerator across selected-model/catalog changes, 
 	const host = document.createElement("div"); document.body.append(host);
 	const root = createRoot(host);
 	const turn: TurnUsage = { id: "summary", messageId: "marker", at: "fixture", model: "fixture:a", steps: [{ inputTokens: 4300, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 }] };
-	const pricing = { cost: 0.003, unpriced: 0, turnCosts: { summary: 0.003 } };
+	const pricing = { cost: 0.003, unpriced: 0, turnCosts: { summary: 0.003 }, cache: { coldTurns: 0, eligibleTurns: 0, extraCost: 0, apiRateEstimate: false, refreshes: 0, refreshCost: 0 } };
 	try {
 		await act(async () => root.render(<StatsBar chatId="fixture" turns={[turn]} contextTokens={83_000} pricing={pricing} />));
 		const context = () => host.querySelector('[data-testid="stats-context"]')?.textContent;

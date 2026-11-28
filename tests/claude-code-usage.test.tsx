@@ -18,7 +18,7 @@ for (const model of CLAUDE_CODE_MODELS) test(`${model.id}: token usage is retain
 	const turn: TurnUsage = { id: "cli-turn", messageId: "cli-message", at: "2026-10-28T00:00:00Z", model: id, steps: [step] };
 	assert(!isSubscriptionModel(id));
 	assert.equal(callCost(step, id), null);
-	const pricing = sessionCost({ turns: [turn] });
+	const pricing = sessionCost({ turns: [turn], messages: [] });
 	assert.equal(pricing.unpriced, 1); assert.equal(pricing.subscription, undefined);
 	assert.equal(pricing.turnCosts[turn.id], null);
 	assert.deepEqual(sumSteps(turn.steps), { ...step, cacheWrite1hTokens: undefined, reasoningTokens: undefined });
@@ -36,7 +36,7 @@ for (const model of CLAUDE_CODE_MODELS) test(`${model.id}: token usage is retain
 test("mixed session totals retain known API dollars and subscription labels alongside CLI billing", () => {
 	const cli: TurnUsage = { id: "cli", messageId: "cli", at: "2026-10-28T00:00:00Z", model: "claude-code:sonnet", steps: [step] };
 	const api = { ...cli, id: "api", messageId: "api", model: "openai:fixture" };
-	const pricing = { cost: 0.12, unpriced: 1, turnCosts: { cli: null, api: 0.12 } };
+	const pricing = { cost: 0.12, unpriced: 1, turnCosts: { cli: null, api: 0.12 }, cache: { coldTurns: 0, eligibleTurns: 0, extraCost: 0, apiRateEstimate: false, refreshes: 0, refreshCost: 0 } };
 	const html = renderToStaticMarkup(<StatsBar turns={[api, cli]} pricing={pricing} />);
 	assert.match(html, /data-testid="stats-cost">\$0\.1200 \+ CLI<\/span>/);
 	const subscription = { ...cli, id: "plan", messageId: "plan", model: "chatgpt:fixture" };
