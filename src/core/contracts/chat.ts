@@ -192,6 +192,11 @@ export interface TurnUsage {
 	model: string;
 	/** One entry per agent step (model call) in this turn. */
 	steps: CallUsage[];
+	/** "cache-refresh": the entry records one cache refresh call, a replay of
+	 * the session's last request that only keeps the provider's prompt cache
+	 * alive. Its messageId is the assistant message whose request was
+	 * replayed. Absent for every other entry. */
+	kind?: "cache-refresh";
 }
 
 // ─── Plan blocks (the plan lives in the chat) ────────────────────────────────

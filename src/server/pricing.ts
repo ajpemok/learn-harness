@@ -42,8 +42,24 @@ export function callCost(call: Partial<CallUsage>, modelId: string): number | nu
 export function turnCost(turn: TurnUsage): number | null {
 	return foldTurnCost(turn, callCost);
 }
-export function sessionCost(record: Pick<ChatRecord, "turns">) {
-	return foldSessionCost(record, callCost);
+/** Subscription and CLI routes mapped to the API provider that sells the
+ * same model ids. GitHub Copilot and custom providers have no mapping. */
+const API_RATE_PROVIDERS = new Map([
+	["chatgpt", "openai"],
+	[CLAUDE_CODE_PROVIDER, "anthropic"],
+	["xai-subscription", "xai"],
+]);
+
+/** Prices a subscription or CLI call at its API provider's rates. Only the
+ * cold-turn extra cost uses this; billing totals keep callCost. */
+function apiRateCost(call: Partial<CallUsage>, modelId: string): number | null {
+	const colon = modelId.indexOf(":");
+	const provider = colon < 0 ? undefined : API_RATE_PROVIDERS.get(modelId.slice(0, colon));
+	return provider ? callCost(call, `${provider}:${modelId.slice(colon + 1)}`) : null;
+}
+
+export function sessionCost(record: Pick<ChatRecord, "turns" | "messages">) {
+	return foldSessionCost(record, callCost, apiRateCost);
 }
 export function jobCost(job: Pick<JobRecord, "usage">): number | null {
 	const usage = job.usage;
