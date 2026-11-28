@@ -64,3 +64,10 @@ test("cache refresh entries are skipped", () => {
 	assert.equal(sessionCacheHitRate({ turns: [real, { ...refresh, steps: [step({ inputTokens: undefined })] }] }), 0.1,
 		"an invalid refresh entry does not hide the rate");
 });
+
+test("compaction attempt entries are skipped", () => {
+	const attempt: TurnUsage = { ...turn([step({ inputTokens: 0, cacheReadTokens: 10_000 })]), kind: "compaction-attempt" };
+	const real = turn([step({ inputTokens: 900, cacheReadTokens: 100 })]);
+	assert.equal(sessionCacheHitRate({ turns: [real, attempt] }), 0.1);
+	assert.equal(sessionCacheHitRate({ turns: [turn([step()]), attempt] }), null, "an attempt alone never shows a rate");
+});
