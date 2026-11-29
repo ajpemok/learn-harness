@@ -167,7 +167,12 @@ Each entry, pending or readable, has a timer that deletes it when it expires, wh
 A successful refresh moves that timer with the expiry.
 The timer is unref'd, so it never keeps the server process alive.
 Replacing, reading after expiry or clearing the entry clears its timer, and server shutdown clears every one.
+A draining server sets no timer for a new entry.
 A read also deletes an expired entry, every new request deletes all expired entries, and deleting a session deletes its entry.
+An idle cache refresh holds its entry from the send until it settles.
+The refresh was sent before the expiry, so a hit that returns after the old expiry still extends the entry.
+While held, an expired entry is not readable, and the timer, a read and a new request for another session leave it in place.
+When the refresh settles, the entry is deleted if it is still expired.
 
 #### When the Cached-Prefix Request Runs
 
@@ -269,8 +274,8 @@ A refresh never moves that time, and a turn that settles without sending a reque
 
 #### When the Timer Fires
 
-When a turn settles, the server reads the chat's capture.
-A turn that ran with all three cache switches off captured nothing and sets no timer; see [The Captured Request](#the-captured-request).
+A turn that ran with all three cache switches off captured nothing, reads no capture at settle and sets no timer; see [The Captured Request](#the-captured-request).
+When any other turn settles, the server reads the chat's capture.
 Otherwise the server sets one timer at Pi's refresh moment (`getCacheWarmingDelayMs`): 90% of the cache lifetime after the capture's last send, at least ten seconds before expiry.
 That is 270 seconds for a five-minute entry and 54 minutes for a one-hour entry.
 With no capture, or when that moment has already passed, it sets no timer.
@@ -292,7 +297,9 @@ When the timer fires, the server first reads the chat's capture and stops when n
 It then reads the settings.
 When warming and idle compaction are both off, it stops before the credential lookup, the chat reread and the engine build.
 In that case it also deletes the capture when **Reuse Prompt Cache for Compaction Summaries** is off, because nothing else reads it.
+It leaves the capture in place while a turn runs or a compaction is in flight, because either may still read it.
 Otherwise the server computes the fingerprint of the credential Pi resolves now.
+The switches can change during that lookup, so the server tests them again after it, with the same result.
 Then each of these stops the policy for the session until the next turn settles:
 
 1. The capture is gone or is not the one the timer was set for.

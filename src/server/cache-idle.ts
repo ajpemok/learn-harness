@@ -77,6 +77,7 @@ import { connectedWindows } from "./events-stream.ts";
 import {
 	clearLastRequest,
 	credentialFingerprint,
+	holdLastRequest,
 	lastRequestOf,
 	monotonicNow,
 	refreshLastRequest,
@@ -292,11 +293,15 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 	// credential lookup, the chat reread and the engine build. With the
 	// cached-prefix summary also off, nothing reads the capture, so it is
 	// cleared.
-	const switches = host.settings();
-	if (!switches.cacheWarming.enabled && !switches.compaction.idleCompaction) {
-		if (!switches.compaction.prefixSummary) clearLastRequest(chatId, captured.generation);
-		return stop();
-	}
+	// A running turn or compaction may still read the capture, so it stays
+	// for them and expires by its own timer.
+	const idleOff = (): boolean => {
+		const switches = host.settings();
+		if (switches.cacheWarming.enabled || switches.compaction.idleCompaction) return false;
+		if (!switches.compaction.prefixSummary && !isTurnRunning(chatId) && !compactionInFlight(chatId)) clearLastRequest(chatId, captured.generation);
+		return true;
+	};
+	if (idleOff()) return stop();
 	// The credential Pi resolves now. It is computed first, so no await
 	// separates the checks below from the refresh.
 	const credential = await credentialFingerprint(captured.model.provider);
@@ -305,6 +310,8 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 	const now = clock.now();
 	const entry = lastRequestOf(chatId, now);
 	if (!entry || entry.generation !== captured.generation) return stop();
+	// The switches can change during the credential lookup.
+	if (idleOff()) return stop();
 	// 3. A turn or a compaction owns the chat, or the server drains; the next
 	// settle schedules again. A hold is tested immediately before the send
 	// below.
@@ -407,6 +414,9 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 	const messageId = lastAssistantId(state.host.chatStore, chatId);
 	const sentAt = state.clock.now();
 	const dispatchedAt = Date.now();
+	// The capture outlives its old expiry until this refresh settles: a hit
+	// that returns after that moment still extends it.
+	const releaseCapture = holdLastRequest(chatId, entry.generation);
 	try {
 		let reply: AssistantMessage | undefined;
 		let failure: unknown;
@@ -448,6 +458,7 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 		clearLastRequest(chatId, entry.generation);
 		release(chatId, state);
 	} finally {
+		releaseCapture?.();
 		clock.clearTimer(deadlineTimer);
 		if (abortTimer !== undefined) clock.clearTimer(abortTimer);
 		settle();

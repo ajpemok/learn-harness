@@ -50,7 +50,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { piModels } from "../agent/models.ts";
-import { onServerShutdown } from "./shutdown.ts";
+import { onServerShutdown, serverIsShuttingDown } from "./shutdown.ts";
 
 /** What the conversation engine applies to the request being dispatched.
  * The capture sits outside the engine, so it reads these separately. */
@@ -182,6 +182,9 @@ interface Entry {
 	timers: ExpiryTimers;
 	/** The timer that removes the entry at its expiry. */
 	expiry?: unknown;
+	/** The number of holds an in-flight cache refresh has on the entry.
+	 *  While held, an expired entry is not removed. */
+	held?: number;
 }
 
 // Next route handlers can load separate module instances, so the map and the
@@ -211,12 +214,40 @@ function remove(chatId: string): void {
  *  rest. */
 function armExpiry(chatId: string, entry: Entry): void {
 	if (entry.expiry !== undefined) entry.timers.clearTimer(entry.expiry);
+	entry.expiry = undefined;
+	// A draining server sets no new timer; its entries go with the process.
+	if (serverIsShuttingDown()) return;
 	entry.expiry = entry.timers.setTimer(() => {
 		entry.expiry = undefined;
 		if (entries().get(chatId) !== entry) return;
+		// A held entry waits for its refresh, which extends or removes it.
+		if (entry.held) return;
 		if (entry.now() >= entry.request.expiresAt) remove(chatId);
 		else armExpiry(chatId, entry);
 	}, Math.max(0, entry.request.expiresAt - entry.now()));
+}
+
+/** Hold the chat's published entry of that generation while a cache refresh
+ * of it is in flight. The refresh was sent before the expiry, so a hit that
+ * returns after the old expiry still extends the entry. While held, the
+ * expiry timer, a sweep and a read leave an expired entry in place, and a
+ * read does not return it. Returns the release, which removes the entry when
+ * it is still expired and otherwise sets its timer again; a second call does
+ * nothing. Undefined when the chat has no published entry of that
+ * generation. */
+export function holdLastRequest(chatId: string, generation: number): (() => void) | undefined {
+	const entry = g.__lhLastRequest?.get(chatId);
+	if (!entry?.reply || entry.request.generation !== generation) return undefined;
+	entry.held = (entry.held ?? 0) + 1;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		entry.held = (entry.held ?? 1) - 1;
+		if (entry.held > 0 || g.__lhLastRequest?.get(chatId) !== entry) return;
+		if (entry.now() >= entry.request.expiresAt) remove(chatId);
+		else if (entry.expiry === undefined) armExpiry(chatId, entry);
+	};
 }
 
 /** Clear every entry's expiry timer (server shutdown). The entries stay. */
@@ -263,10 +294,11 @@ export function monotonicNow(): number {
 	return performance.now();
 }
 
-/** Delete every entry whose cache lifetime has ended. */
+/** Delete every entry whose cache lifetime has ended, except one a refresh
+ *  holds. */
 function sweepExpired(now: number): void {
 	for (const [chatId, entry] of [...entries()]) {
-		if (now >= entry.request.expiresAt) remove(chatId);
+		if (now >= entry.request.expiresAt && !entry.held) remove(chatId);
 	}
 }
 
@@ -349,12 +381,12 @@ export function captureRequests(
 }
 
 /** The chat's latest published request while its cache lifetime lasts. An
- * expired entry is deleted on read. `now` is the monotonic clock. */
+ * expired entry is deleted on read, unless a refresh holds it. `now` is the monotonic clock. */
 export function lastRequestOf(chatId: string, now = monotonicNow()): LastRequest | undefined {
 	const entry = entries().get(chatId);
 	if (!entry) return undefined;
 	if (now >= entry.request.expiresAt) {
-		remove(chatId);
+		if (!entry.held) remove(chatId);
 		return undefined;
 	}
 	return entry.reply && entry.credential !== undefined ? { ...entry.request, reply: entry.reply, credential: entry.credential } : undefined;
