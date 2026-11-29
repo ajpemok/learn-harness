@@ -106,3 +106,51 @@ describe("browser defaults in Settings > Keyboard", () => {
 		assert.equal(actionForBinding("alt+t"), undefined);
 	});
 });
+
+describe("core rebinds refuse a key another action uses", () => {
+	const alert = (host: HTMLElement) => host.querySelector("[role=alert]")?.textContent ?? null;
+	const armed = (host: HTMLElement, id: string) => host.querySelector(`[data-testid="kbd-row-${id}"]`)!.textContent!.includes("Press keys…");
+
+	it("refuses another core action's default, names it and stays armed", async () => {
+		const host = await mount();
+		await click(host, "kbd-rebind-find");
+		const event = await press({ key: "k", code: "KeyK", ctrlKey: true });
+		assert.equal(event.defaultPrevented, true);
+		assert.equal(alert(host), "Already used by Model Selector.");
+		assert.deepEqual(loadOverrides(), {});
+		assert.ok(armed(host, "find"));
+		await press({ key: "y", code: "KeyY", ctrlKey: true });
+		assert.equal(alert(host), null);
+		assert.deepEqual(loadOverrides(), { find: "mod+y" });
+	});
+
+	it("checks the browser default and saved overrides, not only the desktop defaults", async () => {
+		storage.set("lh:keymap", JSON.stringify({ "open-model-picker": "mod+shift+y" }));
+		const host = await mount();
+		await click(host, "kbd-rebind-find");
+		await press({ key: "†", code: "KeyT", altKey: true });
+		assert.equal(alert(host), "Already used by Toggle All Your Thinking.");
+		await press({ key: "Y", code: "KeyY", ctrlKey: true, shiftKey: true });
+		assert.equal(alert(host), "Already used by Model Selector.");
+		await press({ key: "k", code: "KeyK", ctrlKey: true });
+		assert.equal(alert(host), null, "a freed default is available");
+		assert.deepEqual(loadOverrides(), { "open-model-picker": "mod+shift+y", find: "mod+k" });
+	});
+
+	it("pressing the action's own current key is not a clash", async () => {
+		const host = await mount();
+		await click(host, "kbd-rebind-find");
+		await press({ key: "f", code: "KeyF", metaKey: true });
+		assert.equal(alert(host), null);
+		assert.ok(!armed(host, "find"));
+		assert.deepEqual(loadOverrides(), { find: "mod+f" });
+	});
+
+	it("leaves saved overrides that already clash as they are", async () => {
+		storage.set("lh:keymap", JSON.stringify({ find: "mod+k" }));
+		const host = await mount();
+		assert.equal(alert(host), null);
+		assert.deepEqual(loadOverrides(), { find: "mod+k" });
+		assert.equal(host.querySelector(`[data-testid="kbd-row-find"] kbd`)!.textContent, formatBinding("mod+k"));
+	});
+});

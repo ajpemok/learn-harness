@@ -13,7 +13,9 @@
  *
  * Plugin actions share this editor/store. Plugin assignments protect core
  * bindings, override competing plugin defaults, and refuse user collisions.
- * Existing core-to-core rebinding behavior is unchanged.
+ * A core rebind to the current key of another dispatchable core action or
+ * of an active plugin action is refused and the row stays armed. Saved
+ * overrides that already clash are left as they are.
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -90,11 +92,18 @@ export function KeyboardSection() {
 			if (e.key === "Control" || e.key === "Meta" || e.key === "Alt" || e.key === "Shift") return;
 			const binding = eventBinding(e);
 			if (!binding) return;
-			const next = nextOverrides(loadOverrides(), rebinding, binding);
+			const current = loadOverrides();
+			const next = nextOverrides(current, rebinding, binding);
 			if (rebinding.startsWith("plugin:")) {
 				if (!isPluginShortcutBinding(binding)) { setRebindError("Use a Mod/Alt chord or function key. Escape, Tab and Enter are reserved."); return; }
 				const row = resolvePluginShortcuts(candidates, next, coreShortcutBindings(next)).find(row => row.id === rebinding);
 				if (!row || row.status !== "active") { setRebindError(row?.reason ?? "This plugin action is no longer available."); return; }
+			} else {
+				// A core key another action already answers to stays unsaved.
+				// The action's own current key is not a clash.
+				const owner = KEYBOARD_ACTIONS.find(def => !def.displayOnly && def.id !== rebinding && (current[def.id] ?? defaultBinding(def)) === binding)?.label
+					?? resolvePluginShortcuts(candidates, current, coreShortcutBindings(current)).find(row => row.status === "active" && row.binding === binding)?.name;
+				if (owner) { setRebindError(`Already used by ${owner}.`); return; }
 			}
 			setRebindError(null);
 			saveOverrides(next);
