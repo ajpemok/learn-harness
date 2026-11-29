@@ -880,6 +880,7 @@ export interface TurnUsage {
     at: string;
     model: string;
     steps: CallUsage[];
+    kind?: "cache-refresh" | "compaction-attempt";
 }
 ```
 
@@ -892,6 +893,7 @@ export interface TurnUsage {
 - [at](#turnusage-at)
 - [model](#turnusage-model)
 - [steps](#turnusage-steps)
+- [kind](#turnusage-kind)
 
 ### TurnUsage id
 
@@ -932,4 +934,19 @@ One entry per agent step (model call) in this turn.
 
 ```ts
 steps: CallUsage[];
+```
+
+### TurnUsage kind
+
+"cache-refresh": the entry records one cache refresh call, a replay of
+the session's last request that only keeps the provider's prompt cache
+alive. Its messageId is the assistant message whose request was
+replayed.
+"compaction-attempt": the entry records the billed calls of a
+compaction that saved no marker. Its messageId is the saved record's
+last assistant message.
+Both count toward money totals only. Absent for every other entry.
+
+```ts
+kind?: "cache-refresh" | "compaction-attempt";
 ```
