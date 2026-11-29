@@ -24,6 +24,7 @@ import type {
 	CustomModelOverride,
 	GeneralSettings,
 	DictationSettings,
+	DictationSettingsPatch,
 	GraphSettings,
 	ModelsSettings,
 	ModelSlot,
@@ -514,29 +515,44 @@ export function parseCacheWarmingSettingsBody(body: unknown): SettingsBodyResult
 }
 
 /** dictation: { language?: one of Nova-3's supported language codes,
- *  service?: deepgram | local, url?: an http or https base address, model?: a name } */
-export function parseDictationSettingsBody(body: unknown): SettingsBodyResult<DictationSettings> {
+ *  service?: deepgram | local, url?: an http or https base address, model?: a name },
+ *  each field also accepting `null` to clear it. */
+export function parseDictationSettingsBody(body: unknown): SettingsBodyResult<DictationSettingsPatch> {
 	const raw = asRecord(body);
 	if (!raw) return { ok: false, error: "Invalid JSON body" };
-	const settings: DictationSettings = {};
-	if (raw.language !== undefined) {
+	const settings: DictationSettingsPatch = {};
+	if (raw.language === null) settings.language = null;
+	else if (raw.language !== undefined) {
 		if (!isDictationLanguage(raw.language)) return { ok: false, error: "Unsupported dictation language" };
 		settings.language = raw.language;
 	}
-	if (raw.service !== undefined) {
+	if (raw.service === null) settings.service = null;
+	else if (raw.service !== undefined) {
 		if (!isDictationService(raw.service)) return { ok: false, error: "Unsupported dictation service" };
 		settings.service = raw.service;
 	}
-	if (raw.url !== undefined) {
+	if (raw.url === null) settings.url = null;
+	else if (raw.url !== undefined) {
 		const url = typeof raw.url === "string" ? normalizeBaseUrl(raw.url) : "";
 		if (!url) return { ok: false, error: "Server address must be an http or https URL" };
 		settings.url = url;
 	}
-	if (raw.model !== undefined) {
+	if (raw.model === null) settings.model = null;
+	else if (raw.model !== undefined) {
 		if (typeof raw.model !== "string" || !raw.model.trim()) return { ok: false, error: "Model must be a non-empty name" };
 		settings.model = raw.model.trim();
 	}
 	return { ok: true, settings };
+}
+
+/** Applies a dictation write to the stored section field by field. */
+export function mergeDictationSettings(stored: DictationSettings | undefined, patch: DictationSettingsPatch): DictationSettings {
+	const next: Record<string, unknown> = { ...stored };
+	for (const [key, value] of Object.entries(patch)) {
+		if (value === null) delete next[key];
+		else if (value !== undefined) next[key] = value;
+	}
+	return next as DictationSettings;
 }
 
 /** The custom endpoint's per-model pins (PATCH /api/custom-provider): the

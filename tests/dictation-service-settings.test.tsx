@@ -5,6 +5,7 @@ import { parseHTML } from "linkedom";
 import { notifySettingsSaved } from "../components/settings-signal.ts";
 import { AUTH_KEYS, type AuthKeyStatus, type DictationDefaults, type UserSettings } from "../src/core/index.ts";
 import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { mergeDictationSettings, parseDictationSettingsBody } from "../src/server/settings-body.ts";
 
 let dispose: (() => Promise<void>) | undefined;
 let restore: (() => void) | undefined;
@@ -31,7 +32,12 @@ async function fixture(dictation: UserSettings["dictation"], defaults: Dictation
 		id: "DEEPGRAM_API_KEY", info: AUTH_KEYS.find((key) => key.id === "DEEPGRAM_API_KEY")!,
 		present: false, masked: null, source: "none", shadowedByEnv: false,
 	};
-	const state = { record: { version: 1, dictation } as UserSettings, writes: [] as unknown[] };
+	const state = {
+		record: { version: 1, dictation } as UserSettings,
+		writes: [] as unknown[],
+		/** Holds the next PUT's reply until it settles. */
+		hold: undefined as Promise<void> | undefined,
+	};
 	const previous = new Map<string, PropertyDescriptor | undefined>();
 	for (const [name, value] of Object.entries({
 		React, window: win, document: doc, Element: win.Element, HTMLElement: win.HTMLElement,
@@ -46,8 +52,13 @@ async function fixture(dictation: UserSettings["dictation"], defaults: Dictation
 			if (url !== "/api/settings/dictation") return Response.json({}, { status: 404 });
 			const body = JSON.parse(init!.body as string);
 			state.writes.push(body);
-			if (body.url === "ftp://host") return Response.json({ error: "Server address must be an http or https URL" }, { status: 400 });
-			state.record = { ...state.record, dictation: body };
+			const hold = state.hold;
+			state.hold = undefined;
+			await hold;
+			// The route: validate, then merge by field.
+			const parsed = parseDictationSettingsBody(body);
+			if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 });
+			state.record = { ...state.record, dictation: mergeDictationSettings(state.record.dictation, parsed.settings) };
 			return Response.json({ settings: state.record });
 		},
 	})) {
@@ -93,14 +104,15 @@ test("the Dictation group shows the service menu, address and model with the env
 	assert.doesNotMatch(byTest("row-dictation-model")!.className, /opacity-40/);
 });
 
-test("choosing Deepgram saves the whole section and dims the server rows", async () => {
+test("choosing Deepgram sends only the service and dims the server rows", async () => {
 	const f = await fixture({ language: "pl", url: "http://site:9000", model: "site-model" }, ENV);
 	assert.equal(byTest<HTMLInputElement>("dictation-url")!.value, "http://site:9000");
 	await click(byTest("dictation-service"));
 	assert.ok(byTest("dictation-service-menu"));
 	assert.deepEqual([...byTest("dictation-service-menu")!.querySelectorAll("button")].map((b) => b.textContent), ["Deepgram", "Local Server✓"]);
 	await click(byTest("dictation-service-deepgram"));
-	assert.deepEqual(f.state.writes, [{ language: "pl", url: "http://site:9000", model: "site-model", service: "deepgram" }]);
+	assert.deepEqual(f.state.writes, [{ service: "deepgram" }]);
+	assert.deepEqual(f.state.record.dictation, { language: "pl", url: "http://site:9000", model: "site-model", service: "deepgram" });
 	assert.equal(byTest("dictation-service-menu"), null);
 	assert.match(byTest("dictation-service")!.textContent!, /Deepgram/);
 	assert.match(byTest("row-dictation-url")!.className, /opacity-40/);
@@ -108,22 +120,35 @@ test("choosing Deepgram saves the whole section and dims the server rows", async
 	assert.doesNotMatch(byTest("key-deepgram_api_key")!.className, /opacity-40/);
 });
 
-test("the address and model save beside the language, clear to the environment, and show a rejection", async () => {
+test("the address and model send only their own field, clear to the environment, and show a rejection", async () => {
 	const f = await fixture({ language: "fr", service: "local" }, { service: "deepgram", url: "", model: "whisper-1" });
 	assert.equal(byTest<HTMLInputElement>("dictation-url")!.getAttribute("placeholder"), null, "no environment address, no placeholder");
 	assert.equal(byTest<HTMLInputElement>("dictation-model")!.placeholder, "whisper-1");
 	await commit(byTest<HTMLInputElement>("dictation-url")!, " http://site:9000/v1/ ");
 	await commit(byTest<HTMLInputElement>("dictation-model")!, "small");
-	assert.deepEqual(f.state.writes, [
-		{ language: "fr", service: "local", url: "http://site:9000/v1/" },
-		{ language: "fr", service: "local", url: "http://site:9000/v1", model: "small" },
-	], "the second save carries the confirmed, normalised address");
+	assert.deepEqual(f.state.writes, [{ url: "http://site:9000/v1/" }, { model: "small" }]);
+	assert.deepEqual(f.state.record.dictation, { language: "fr", service: "local", url: "http://site:9000/v1", model: "small" });
+	assert.equal(byTest<HTMLInputElement>("dictation-url")!.value, "http://site:9000/v1", "the field shows the stored, normalised address");
 	await commit(byTest<HTMLInputElement>("dictation-url")!, "");
-	assert.deepEqual(f.state.writes.at(-1), { language: "fr", service: "local", model: "small" });
+	assert.deepEqual(f.state.writes.at(-1), { url: null }, "an empty field clears the override");
 	await commit(byTest<HTMLInputElement>("dictation-url")!, "ftp://host");
 	assert.equal(byTest("dictation-settings-error")!.textContent, "Server address must be an http or https URL");
 	assert.equal(byTest<HTMLInputElement>("dictation-url")!.value, "ftp://host", "a rejected address keeps the draft");
 	assert.deepEqual(f.state.record.dictation, { language: "fr", service: "local", model: "small" });
+});
+
+test("a commit made while another field is still saving applies after it", async () => {
+	const f = await fixture({ language: "fr", service: "local" }, ENV);
+	let release!: () => void;
+	f.state.hold = new Promise<void>((done) => { release = done; });
+	await commit(byTest<HTMLInputElement>("dictation-url")!, "http://site:9000/v1");
+	await commit(byTest<HTMLInputElement>("dictation-model")!, "small");
+	assert.deepEqual(f.state.writes, [{ url: "http://site:9000/v1" }], "the second write waits for the first");
+	await act(async () => { release(); });
+	assert.deepEqual(f.state.writes, [{ url: "http://site:9000/v1" }, { model: "small" }]);
+	assert.deepEqual(f.state.record.dictation, { language: "fr", service: "local", url: "http://site:9000/v1", model: "small" });
+	assert.equal(byTest<HTMLInputElement>("dictation-model")!.value, "small");
+	assert.equal(byTest("dictation-settings-error"), null);
 });
 
 test("the no-address deep link focuses the Server Address field without unfolding a key row", async () => {

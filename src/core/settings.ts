@@ -352,6 +352,10 @@ export interface DictationSettings {
 	model?: string;
 }
 
+/** A dictation write (PUT /api/settings/dictation merges by field): a present
+ *  field is set, `null` clears it, an absent field keeps its stored value. */
+export type DictationSettingsPatch = { [K in keyof DictationSettings]?: DictationSettings[K] | null };
+
 /** Agent settings — everything about the non-conversation machinery. */
 export interface AgentSettings {
 	/** Maximum simultaneous background-worker model requests (default 8).

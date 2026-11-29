@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createDictationLanguageStore } from "../components/dictation-preference.ts";
+import type { DictationSettings } from "../src/core/index.ts";
+import { mergeDictationSettings, parseDictationSettingsBody } from "../src/server/settings-body.ts";
 
 test("all readers immediately receive the confirmed write without another GET", async () => {
 	let reads = 0;
@@ -109,22 +111,55 @@ test("capture also waits for a write initiated as a pending read publishes its r
 	off();
 });
 
-test("a language save sends the whole section, so the service, address and model survive", async () => {
-	const bodies: unknown[] = [];
-	const store = createDictationLanguageStore(async (_url, init) => {
+/** A fake settings server that merges each dictation write by field, like the route. */
+function mergingServer(dictation: DictationSettings, bodies: unknown[], hold?: () => Promise<void>) {
+	let stored = dictation;
+	return async (_url: string | URL | Request, init?: RequestInit) => {
 		if (init?.method === "PUT") {
-			bodies.push(JSON.parse(init.body as string));
-			return Response.json({ settings: { version: 1, dictation: JSON.parse(init.body as string) } });
+			const body = JSON.parse(init.body as string);
+			bodies.push(body);
+			await hold?.();
+			const parsed = parseDictationSettingsBody(body);
+			assert(parsed.ok);
+			stored = mergeDictationSettings(stored, parsed.settings);
+			return Response.json({ settings: { version: 1, dictation: stored } });
 		}
-		return Response.json({
-			settings: { version: 1, dictation: { language: "pl", service: "local", url: "http://site:9000/v1", model: "small" } },
-			dictationDefaults: { service: "deepgram", url: "", model: "whisper-1" },
-		});
-	});
+		return Response.json({ settings: { version: 1, dictation: stored }, dictationDefaults: { service: "deepgram", url: "", model: "whisper-1" } });
+	};
+}
+
+test("a language save sends only the language, so the service, address and model survive", async () => {
+	const bodies: unknown[] = [];
+	const store = createDictationLanguageStore(mergingServer({ language: "pl", service: "local", url: "http://site:9000/v1", model: "small" }, bodies));
 	assert.deepEqual(await store.getDictation(), { language: "pl", service: "local", url: "http://site:9000/v1" });
 	assert.equal(await store.save("multi"), true);
-	assert.deepEqual(bodies, [{ language: "multi", service: "local", url: "http://site:9000/v1", model: "small" }]);
-	assert.equal(await store.saveSettings({ service: undefined }), true);
-	assert.deepEqual(bodies.at(-1), { language: "multi", url: "http://site:9000/v1", model: "small" });
+	assert.deepEqual(bodies, [{ language: "multi" }]);
+	assert.deepEqual(store.getSnapshot().section, { language: "multi", service: "local", url: "http://site:9000/v1", model: "small" });
+	assert.equal(await store.saveSettings({ service: null }), true);
+	assert.deepEqual(bodies.at(-1), { service: null });
 	assert.deepEqual(await store.getDictation(), { language: "multi", service: "deepgram", url: "http://site:9000/v1" }, "a cleared service falls back to the environment");
+});
+
+test("two saves started close together both apply, in order", async () => {
+	const bodies: unknown[] = [];
+	let release!: () => void;
+	const first = new Promise<void>((done) => { release = done; });
+	let held = false;
+	const store = createDictationLanguageStore(mergingServer({ language: "pl" }, bodies, () => {
+		if (held) return Promise.resolve();
+		held = true;
+		return first;
+	}));
+	await store.load();
+	const url = store.saveSettings({ url: "http://site:9000/v1" });
+	const language = store.save("fr");
+	assert.equal(store.getSnapshot().saving, true);
+	await new Promise((done) => setTimeout(done, 10));
+	assert.deepEqual(bodies, [{ url: "http://site:9000/v1" }], "the second write waits for the first");
+	release();
+	assert.deepEqual(await Promise.all([url, language]), [true, true]);
+	assert.deepEqual(bodies, [{ url: "http://site:9000/v1" }, { language: "fr" }]);
+	assert.deepEqual(store.getSnapshot().section, { language: "fr", url: "http://site:9000/v1" });
+	assert.equal(store.getSnapshot().saving, false);
+	assert.equal(await store.getLanguage(), "fr");
 });

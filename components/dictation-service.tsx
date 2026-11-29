@@ -88,7 +88,7 @@ export function DictationServerSettings({ focusAddress, dimmed }: { focusAddress
 				ariaLabel="Server address"
 				testid="dictation-url"
 				disabled={unavailable}
-				onCommit={(next) => saveSettings({ url: next || undefined })}
+				onCommit={(next) => saveSettings({ url: next || null })}
 			/>
 		</SettingsRow>
 		<SettingsRow label="Model" testid="row-dictation-model" dimmed={dimmed}>
@@ -98,7 +98,7 @@ export function DictationServerSettings({ focusAddress, dimmed }: { focusAddress
 				ariaLabel="Dictation model"
 				testid="dictation-model"
 				disabled={unavailable}
-				onCommit={(next) => saveSettings({ model: next || undefined })}
+				onCommit={(next) => saveSettings({ model: next || null })}
 			/>
 		</SettingsRow>
 		{settingsError && <p role="alert" data-testid="dictation-settings-error" className="px-1 text-xs text-error">{settingsError}</p>}

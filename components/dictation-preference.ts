@@ -2,14 +2,15 @@
 
 import { useSyncExternalStore } from "react";
 import {
-	dictationEnvDefaults, FACTORY_SETTINGS, isDictationLanguage, isDictationService, resolveDictation, sanitizeUserSettings,
-	type DictationDefaults, type DictationLanguage, type DictationService, type DictationSettings, type UserSettings,
+	dictationEnvDefaults, FACTORY_SETTINGS, isDictationService, resolveDictation, sanitizeUserSettings,
+	type DictationDefaults, type DictationLanguage, type DictationService, type DictationSettings, type DictationSettingsPatch,
+	type UserSettings,
 } from "@/src/core";
 import { notifySettingsSaved, onSettingsSaved } from "@/components/settings-signal";
 
 const INITIAL = {
 	language: undefined as DictationLanguage | undefined,
-	/** The stored dictation section. Every PUT sends it whole, because the route replaces the section. */
+	/** The stored dictation section, as the last read or confirmed write returned it. */
 	section: undefined as DictationSettings | undefined,
 	/** The environment's service, address and model, from the settings payload. */
 	defaults: undefined as DictationDefaults | undefined,
@@ -34,7 +35,9 @@ function readDefaults(value: unknown): DictationDefaults | undefined {
 export function createDictationLanguageStore(request: typeof fetch, saved: () => void = () => {}) {
 	let snapshot = INITIAL;
 	let reading: Promise<DictationLanguage> | null = null;
+	/** The last queued write; each new write waits for it. */
 	let writing: Promise<boolean> | null = null;
+	let pendingWrites = 0;
 	let revision = 0;
 	let needsRead = true;
 	const listeners = new Set<() => void>();
@@ -74,18 +77,20 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 		return reading;
 	}
 
-	function write(next: DictationSettings, failure: { error: string } | { settingsError: string }): Promise<boolean> {
-		// A different selection must never inherit the previous write's success.
-		if (writing || snapshot.language === undefined) return Promise.resolve(false);
+	/** Sends one changed field. Writes queue behind each other, so two saves
+	 *  started close together both apply, in order. */
+	function write(patch: DictationSettingsPatch, failure: { error: string } | { settingsError: string }): Promise<boolean> {
+		if (snapshot.language === undefined) return Promise.resolve(false);
 		revision++;
 		reading = null;
+		pendingWrites++;
 		const languageWrite = "error" in failure;
 		const cleared = languageWrite ? { error: null } : { settingsError: null };
-		writing = Promise.resolve().then(async () => {
+		const run: Promise<boolean> = (writing ?? Promise.resolve()).then(async () => {
 			try {
 				const res = await request("/api/settings/dictation", {
 					method: "PUT", headers: { "Content-Type": "application/json" },
-					body: JSON.stringify(next),
+					body: JSON.stringify(patch),
 				});
 				if (!res.ok) {
 					// The address and model rows show the route's reason; the language row keeps its own line.
@@ -93,9 +98,11 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 					throw new Error(!languageWrite && typeof rejected?.error === "string" ? rejected.error : "");
 				}
 				const body = await res.json() as { settings: UserSettings };
-				const confirmed = sanitizeUserSettings(body.settings)?.dictation;
-				const language = confirmed?.language ?? (next.language === undefined ? FACTORY_SETTINGS.dictation.language : undefined);
-				if (!confirmed || !isDictationLanguage(language)) throw new Error();
+				const record = sanitizeUserSettings(body.settings);
+				if (!record) throw new Error();
+				const confirmed = record.dictation ?? {};
+				const language = confirmed.language ?? FACTORY_SETTINGS.dictation.language;
+				if (patch.language && confirmed.language !== patch.language) throw new Error();
 				needsRead = false;
 				publish({ language, section: confirmed, ...cleared });
 				saved();
@@ -105,23 +112,22 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 				publish("error" in failure ? { error: failure.error } : { settingsError: detail || failure.settingsError });
 				return false;
 			} finally {
-				writing = null;
-				publish({ saving: false });
+				if (writing === run) writing = null;
+				publish({ saving: --pendingWrites > 0 });
 			}
 		});
+		writing = run;
 		publish({ saving: true, ...cleared });
-		return writing;
+		return run;
 	}
 
 	function save(language: DictationLanguage): Promise<boolean> {
-		return write({ ...snapshot.section, language }, { error: "Could not save dictation language. Try again." });
+		return write({ language }, { error: "Could not save dictation language. Try again." });
 	}
 
-	/** Saves the whole section with the service, address or model replaced. An undefined field clears that override. */
-	function saveSettings(patch: Pick<DictationSettings, "service" | "url" | "model">): Promise<boolean> {
-		const next: DictationSettings = { ...snapshot.section, ...patch };
-		for (const key of Object.keys(patch) as (keyof typeof patch)[]) if (patch[key] === undefined) delete next[key];
-		return write(next, { settingsError: "Could not save dictation settings. Try again." });
+	/** Saves the service, address or model. A null field clears that override. */
+	function saveSettings(patch: Pick<DictationSettingsPatch, "service" | "url" | "model">): Promise<boolean> {
+		return write(patch, { settingsError: "Could not save dictation settings. Try again." });
 	}
 
 	async function getLanguage(): Promise<DictationLanguage> {
