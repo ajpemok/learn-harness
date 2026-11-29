@@ -126,14 +126,20 @@ export function dictationServerError(status: number): string {
 	return `Dictation server returned an error (${status})`;
 }
 
-/** True when the bytes start with the 44-byte header pcmToWav writes and hold an even number of data bytes. */
+/** True when the bytes are the WAV pcmToWav writes: the 44-byte header with a
+ *  RIFF size that matches the body, 16-bit PCM, one channel at 16,000 Hz, and
+ *  an even number of data bytes after it. */
 export function isDictationWav(wav: Uint8Array): boolean {
 	if (wav.byteLength < 44) return false;
 	const ascii = (offset: number) => String.fromCharCode(...wav.subarray(offset, offset + 4));
 	const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
 	const dataBytes = wav.byteLength - 44;
-	return ascii(0) === "RIFF" && ascii(8) === "WAVE" && ascii(12) === "fmt " && ascii(36) === "data" &&
-		view.getUint32(40, true) === dataBytes && dataBytes % 2 === 0;
+	return ascii(0) === "RIFF" && view.getUint32(4, true) === wav.byteLength - 8 && ascii(8) === "WAVE" &&
+		ascii(12) === "fmt " && view.getUint32(16, true) === 16 &&
+		view.getUint16(20, true) === 1 && view.getUint16(22, true) === 1 &&
+		view.getUint32(24, true) === DICTATION_SAMPLE_RATE && view.getUint32(28, true) === DICTATION_SAMPLE_RATE * 2 &&
+		view.getUint16(32, true) === 2 && view.getUint16(34, true) === 16 &&
+		ascii(36) === "data" && view.getUint32(40, true) === dataBytes && dataBytes % 2 === 0;
 }
 
 /** Wraps captured 16-bit little-endian PCM frames as one mono WAV file.

@@ -136,8 +136,28 @@ describe("WAV wrapping", () => {
 		const short = AUDIO.slice();
 		new DataView(short.buffer).setUint32(40, 2, true);
 		assert.equal(isDictationWav(short), false, "a data length unlike the body");
+		for (const [name, change] of unlikeTheBrowser) assert.equal(isDictationWav(change(AUDIO)), false, name);
 	});
 });
+
+/** Headers that differ from the WAV the browser writes in one field each. */
+const unlikeTheBrowser: [string, (wav: Uint8Array) => Uint8Array][] = [
+	["a RIFF size unlike the body", (wav) => edited(wav, (view) => view.setUint32(4, wav.byteLength, true))],
+	["a fmt chunk that is not 16 bytes", (wav) => edited(wav, (view) => view.setUint32(16, 18, true))],
+	["IEEE float format", (wav) => edited(wav, (view) => view.setUint16(20, 3, true))],
+	["two channels", (wav) => edited(wav, (view) => { view.setUint16(22, 2, true); view.setUint32(28, 64_000, true); view.setUint16(32, 4, true); })],
+	["44,100 Hz", (wav) => edited(wav, (view) => { view.setUint32(24, 44_100, true); view.setUint32(28, 88_200, true); })],
+	["8 bits per sample", (wav) => edited(wav, (view) => { view.setUint16(34, 8, true); view.setUint32(28, 16_000, true); view.setUint16(32, 1, true); })],
+	["a byte rate unlike 16 kHz mono 16-bit", (wav) => edited(wav, (view) => view.setUint32(28, 16_000, true))],
+	["a block align unlike mono 16-bit", (wav) => edited(wav, (view) => view.setUint16(32, 4, true))],
+	["no fmt chunk", (wav) => { const copy = wav.slice(); copy.set([0x4c, 0x49, 0x53, 0x54], 12); return copy; }],
+];
+
+function edited(wav: Uint8Array, change: (view: DataView) => void): Uint8Array {
+	const copy = wav.slice();
+	change(new DataView(copy.buffer));
+	return copy;
+}
 
 describe("Local Server configuration", () => {
 	it("sends the base language and nothing for Multilingual", () => {
@@ -484,7 +504,7 @@ describe("the transcribe and settings routes", () => {
 		assert.equal(server.received.length, 1);
 	});
 
-	it("rejects a body that is not a 16-bit WAV with 400", async () => {
+	it("rejects a body that is not the browser's 16 kHz mono 16-bit PCM WAV with 400", async () => {
 		const server = await started();
 		writeSettings({ version: 1, dictation: { service: "local", url: server.url } });
 		const noRiff = AUDIO.slice();
@@ -492,8 +512,12 @@ describe("the transcribe and settings routes", () => {
 		const odd = new Uint8Array(AUDIO.byteLength + 1);
 		odd.set(AUDIO);
 		new DataView(odd.buffer).setUint32(40, AUDIO.byteLength - 43, true);
-		for (const body of [noRiff, odd, new Uint8Array(10), new Uint8Array()]) {
-			assert.equal((await transcribe("en", { body })).status, 400);
+		const bodies: [string, Uint8Array][] = [["no RIFF", noRiff], ["an odd data length", odd], ["10 bytes", new Uint8Array(10)], ["empty", new Uint8Array()],
+			...unlikeTheBrowser.map(([name, change]): [string, Uint8Array] => [name, change(AUDIO)])];
+		for (const [name, body] of bodies) {
+			const res = await transcribe("en", { body: body as Uint8Array<ArrayBuffer> });
+			assert.equal(res.status, 400, name);
+			assert.deepEqual(await res.json(), { message: "Dictation recording is not a 16 kHz mono 16-bit WAV" }, name);
 		}
 		assert.equal(server.received.length, 0);
 	});

@@ -8,10 +8,11 @@
  * when it does not, 503 {message} without an address.
  *
  * POST /api/stt/transcribe?language=<code>: one WAV recording (16 kHz, mono,
- * 16-bit) with `Content-Type: audio/wav`, at most 10 minutes long. 200 {text},
- * or {message} with a failure status: 415 for another content type, 413 for a
- * body over the cap or unlike its Content-Length, 400 for a body that is not
- * such a WAV. The audio is held in memory only and never logged.
+ * 16-bit PCM, the 44-byte header the browser writes) with
+ * `Content-Type: audio/wav`, at most 10 minutes long. 200 {text}, or {message}
+ * with a failure status: 415 for another content type, 413 for a body over the
+ * cap or unlike its Content-Length, 400 for a body that is not such a WAV. The
+ * audio is held in memory only and never logged.
  */
 import {
 	DICTATION_NO_ADDRESS,
@@ -90,7 +91,7 @@ export async function POST(request: Request) {
 		return Response.json(TOO_LARGE, { status: 413 });
 	}
 	if (!audio) return Response.json(TOO_LARGE, { status: 413 });
-	if (!isDictationWav(audio)) return Response.json({ message: "Dictation recording is not a 16-bit WAV" }, { status: 400 });
+	if (!isDictationWav(audio)) return Response.json({ message: "Dictation recording is not a 16 kHz mono 16-bit WAV" }, { status: 400 });
 	const result = await transcribeAudio({ audio, language, url, model, apiKey, signal: request.signal });
 	return result.ok
 		? Response.json({ text: result.text })
