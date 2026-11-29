@@ -394,7 +394,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 }): Dictation {
 	const primary = destination === "primary";
 	const owner = useRef(Symbol("dictation")).current;
-	const { getDictation } = useDictationLanguage();
+	const { getDictation, load: loadDictation } = useDictationLanguage();
 	// A switch from Local Server to Deepgram in Settings pre-mints the next token then.
 	const resolvedService = useDictationService();
 	const lastServiceRef = useRef(resolvedService);
@@ -761,12 +761,10 @@ export function useDictation({ append, destination = "primary", disabled = false
 			setPhase("recording");
 			return;
 		}
-		let token: string;
+		let token: string | null;
 		try {
 			// A warm 204 from before a switch to Deepgram is no token: mint again.
-			const minted = (await tokenPromise) ?? (await mintFreshToken());
-			if (minted === null) throw new Error("token unavailable");
-			token = minted;
+			token = (await tokenPromise) ?? (await mintFreshToken());
 		} catch (e) {
 			if (gen !== genRef.current) return;
 			setError(e instanceof Error ? e.message : "token unavailable");
@@ -774,10 +772,18 @@ export function useDictation({ append, destination = "primary", disabled = false
 			return;
 		}
 		if (gen !== genRef.current) return;
+		if (token === null) {
+			// A fresh 204: the server now resolves Local Server, so this tab's
+			// settings are stale. Re-read them and end the run without an error;
+			// the next press records on the service they resolve to.
+			void loadDictation(true).catch(() => {});
+			cleanup();
+			return;
+		}
 		// Mitigation B: the handshake fires the moment the graph is live,
 		// overlapping any remaining token wait — mic-gated, never before it.
 		openSocket(gen, token, language);
-	}, [openSocket, cleanup, getDictation, owner, primary, setPhase]);
+	}, [openSocket, cleanup, getDictation, loadDictation, owner, primary, setPhase]);
 
 	/** Local Server: send one WAV and flush the reply's text. A failed upload
 	 *  discards the recording and shows the error. */

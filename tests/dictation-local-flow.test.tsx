@@ -626,3 +626,28 @@ test("a late transcript goes to the question field the run started in, as with D
 		restore = undefined;
 	}
 });
+
+test("a stale tab that believes Deepgram re-reads the settings on a 204 and the next press records on Local Server", async () => {
+	const f = await fixture({ service: "deepgram" });
+	await act(async () => { f.dictation.toggle(); });
+	await act(async () => { Socket.all[0]!.open(); Socket.all[0]!.final("First."); });
+	// Another tab switches the site to Local Server; this tab still resolves Deepgram,
+	// and the pre-mint after this run gets a 204.
+	f.state.record = { version: 1, dictation: { service: "local", url: SITE } };
+	await act(async () => { f.dictation.stop(); });
+	await act(async () => { Socket.all[0]!.end(); });
+	assert.deepEqual(f.state.appends, ["First."]);
+	f.state.appends = [];
+	await act(async () => { f.dictation.toggle(); });
+	assert.equal(Socket.all.length, 1, "no socket without a token");
+	assert.equal(f.dictation.phase, "idle");
+	assert.equal(f.dictation.error, null, "the press ends with no error");
+	assert.equal(isDictationActive(), false);
+	await act(async () => { f.dictation.toggle(); });
+	assert.equal(f.dictation.phase, "recording");
+	assert.equal(f.state.reaches, 1, "the next press runs the Local Server check");
+	await act(async () => { Worklet.all.at(-1)!.audio(loud(1000)); });
+	await act(async () => { f.dictation.toggle(); });
+	assert.deepEqual(f.state.appends, ["Hello there."]);
+	assert.equal(f.dictation.error, null);
+});
