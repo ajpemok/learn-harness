@@ -2,12 +2,31 @@
 
 import { useSyncExternalStore } from "react";
 import {
-	FACTORY_SETTINGS, isDictationLanguage, sanitizeUserSettings,
-	type DictationLanguage, type UserSettings,
+	dictationEnvDefaults, FACTORY_SETTINGS, isDictationLanguage, isDictationService, resolveDictation, sanitizeUserSettings,
+	type DictationDefaults, type DictationLanguage, type DictationService, type DictationSettings, type UserSettings,
 } from "@/src/core";
 import { notifySettingsSaved, onSettingsSaved } from "@/components/settings-signal";
 
-const INITIAL = { language: undefined as DictationLanguage | undefined, saving: false, error: null as string | null };
+const INITIAL = {
+	language: undefined as DictationLanguage | undefined,
+	/** The stored dictation section. Every PUT sends it whole, because the route replaces the section. */
+	section: undefined as DictationSettings | undefined,
+	/** The environment's service, address and model, from the settings payload. */
+	defaults: undefined as DictationDefaults | undefined,
+	saving: false,
+	error: null as string | null,
+	/** A failed service, address or model save. */
+	settingsError: null as string | null,
+};
+
+const FALLBACK_DEFAULTS = dictationEnvDefaults({});
+
+function readDefaults(value: unknown): DictationDefaults | undefined {
+	if (value === null || typeof value !== "object") return;
+	const { service, url, model } = value as Record<string, unknown>;
+	if (!isDictationService(service) || typeof url !== "string" || typeof model !== "string") return;
+	return { service, url, model };
+}
 
 /** One confirmed preference and one write in flight, shared by every surface.
  * The factory keeps transport tests isolated without a second persistence path.
@@ -34,14 +53,14 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 			try {
 				const res = await request("/api/settings");
 				if (!res.ok) throw new Error();
-				const body = await res.json() as { settings: UserSettings | null };
+				const body = await res.json() as { settings: UserSettings | null; dictationDefaults?: unknown };
 				if (!("settings" in body)) throw new Error();
 				const record = sanitizeUserSettings(body.settings);
 				if (body.settings !== null && record === null) throw new Error();
 				if (version !== revision) return getLanguage();
 				const language = record?.dictation?.language ?? FACTORY_SETTINGS.dictation.language;
 				needsRead = false;
-				publish({ language, error: null });
+				publish({ language, section: record?.dictation ?? {}, defaults: readDefaults(body.dictationDefaults), error: null });
 				return language;
 			} catch {
 				if (version !== revision) return getLanguage();
@@ -55,35 +74,54 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 		return reading;
 	}
 
-	function save(language: DictationLanguage): Promise<boolean> {
+	function write(next: DictationSettings, failure: { error: string } | { settingsError: string }): Promise<boolean> {
 		// A different selection must never inherit the previous write's success.
 		if (writing || snapshot.language === undefined) return Promise.resolve(false);
 		revision++;
 		reading = null;
+		const languageWrite = "error" in failure;
+		const cleared = languageWrite ? { error: null } : { settingsError: null };
 		writing = Promise.resolve().then(async () => {
 			try {
 				const res = await request("/api/settings/dictation", {
 					method: "PUT", headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ language }),
+					body: JSON.stringify(next),
 				});
-				if (!res.ok) throw new Error();
+				if (!res.ok) {
+					// The address and model rows show the route's reason; the language row keeps its own line.
+					const rejected = await res.json().catch(() => null) as { error?: unknown } | null;
+					throw new Error(!languageWrite && typeof rejected?.error === "string" ? rejected.error : "");
+				}
 				const body = await res.json() as { settings: UserSettings };
-				const confirmed = body.settings?.dictation?.language;
-				if (!isDictationLanguage(confirmed)) throw new Error();
+				const confirmed = sanitizeUserSettings(body.settings)?.dictation;
+				const language = confirmed?.language ?? (next.language === undefined ? FACTORY_SETTINGS.dictation.language : undefined);
+				if (!confirmed || !isDictationLanguage(language)) throw new Error();
 				needsRead = false;
-				publish({ language: confirmed, error: null });
+				publish({ language, section: confirmed, ...cleared });
 				saved();
 				return true;
-			} catch {
-				publish({ error: "Could not save dictation language. Try again." });
+			} catch (e) {
+				const detail = e instanceof Error ? e.message : "";
+				publish("error" in failure ? { error: failure.error } : { settingsError: detail || failure.settingsError });
 				return false;
 			} finally {
 				writing = null;
 				publish({ saving: false });
 			}
 		});
-		publish({ saving: true, error: null });
+		publish({ saving: true, ...cleared });
 		return writing;
+	}
+
+	function save(language: DictationLanguage): Promise<boolean> {
+		return write({ ...snapshot.section, language }, { error: "Could not save dictation language. Try again." });
+	}
+
+	/** Saves the whole section with the service, address or model replaced. An undefined field clears that override. */
+	function saveSettings(patch: Pick<DictationSettings, "service" | "url" | "model">): Promise<boolean> {
+		const next: DictationSettings = { ...snapshot.section, ...patch };
+		for (const key of Object.keys(patch) as (keyof typeof patch)[]) if (patch[key] === undefined) delete next[key];
+		return write(next, { settingsError: "Could not save dictation settings. Try again." });
 	}
 
 	async function getLanguage(): Promise<DictationLanguage> {
@@ -95,8 +133,14 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 		}
 	}
 
+	/** The confirmed language and the service a recording uses. */
+	async function getDictation(): Promise<{ language: DictationLanguage; service: DictationService }> {
+		const language = await getLanguage();
+		return { language, service: resolveDictation(snapshot.section, snapshot.defaults ?? FALLBACK_DEFAULTS).service };
+	}
+
 	return {
-		load, save, getLanguage,
+		load, save, saveSettings, getLanguage, getDictation,
 		getSnapshot: () => snapshot,
 		getServerSnapshot: () => INITIAL,
 		subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -128,5 +172,8 @@ function subscribe(listener: () => void) {
 
 export function useDictationLanguage() {
 	const snapshot = useSyncExternalStore(subscribe, store.getSnapshot, store.getServerSnapshot);
-	return { ...snapshot, load: store.load, save: store.save, getLanguage: store.getLanguage };
+	return {
+		...snapshot, load: store.load, save: store.save, saveSettings: store.saveSettings,
+		getLanguage: store.getLanguage, getDictation: store.getDictation,
+	};
 }

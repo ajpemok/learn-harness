@@ -44,6 +44,7 @@ import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
 import { MenuShell } from "@/components/menu-shell";
 import { notifySettingsSaved } from "@/components/settings-signal";
 import { DictationLanguageSetting } from "@/components/dictation-language";
+import { DICTATION_ADDRESS_ROW, DictationServerSettings, DictationServiceSetting, useDictationService } from "@/components/dictation-service";
 
 /** One pi-ai provider with plain API-key auth (the Platform seam —
  *  derived from pi-ai's own env-key table; no drift possible). */
@@ -174,8 +175,11 @@ function KeyTableRow({
 	onDelete,
 	onCancel,
 	testid,
+	dimmed = false,
 }: {
 	label: string;
+	/** The key does not apply to the selected service; the row stays editable. */
+	dimmed?: boolean;
 	/** The "Get a key ↗" target — curated keys carry one. */
 	docsUrl?: string;
 	status: AuthKeyStatus;
@@ -266,7 +270,7 @@ function KeyTableRow({
 	}
 
 	return (
-		<div data-testid={testid} className={envOwned ? "opacity-40" : undefined}>
+		<div data-testid={testid} className={envOwned || dimmed ? "opacity-40" : undefined}>
 			<button
 				type="button"
 				aria-expanded={expanded}
@@ -379,7 +383,9 @@ export function KeysSection({
 	const [loading, setLoading] = useState(true);
 	/** The unfolded row (its id), null = all folded. Seeded by the
 	 *  deep-link (initialRow) and re-followed when it retargets. */
-	const [openRow, setOpenRow] = useState<string | null>(initialRow ?? null);
+	const keyRow = initialRow === DICTATION_ADDRESS_ROW ? undefined : initialRow;
+	const [openRow, setOpenRow] = useState<string | null>(keyRow ?? null);
+	const dictationService = useDictationService();
 	/** The paste editor for a freshly chosen Add-provider target. */
 	const [adding, setAdding] = useState<ProviderKeyInfo | null>(null);
 	// Only previously opened providers are cached. Escape folds their editors
@@ -435,8 +441,8 @@ export function KeysSection({
 	// same while-open pattern the dialog's section nav uses) unfolds the
 	// named row; a fresh mount seeds it via the useState initializer.
 	useEffect(() => {
-		if (initialRow !== undefined) setOpenRow(initialRow);
-	}, [initialRow]);
+		if (keyRow !== undefined) setOpenRow(keyRow);
+	}, [keyRow]);
 
 	async function saveKey(id: string, value: string): Promise<string | null> {
 		const res = await fetch(`/api/keys/${id}`, {
@@ -589,6 +595,7 @@ export function KeysSection({
 			</fieldset>
 
 			{(["Dictation", "Search"] as const).map((label) => <SettingsGroup key={label} label={label} testid={label === "Dictation" ? "group-dictation" : "group-search"}>
+				{label === "Dictation" && <DictationServiceSetting />}
 				<fieldset disabled={readOnly} className="contents">
 				{toolRows.filter((status) => label === "Dictation" ? status.id === "DEEPGRAM_API_KEY" : status.id !== "DEEPGRAM_API_KEY").map((status) => (
 					<KeyTableRow
@@ -606,12 +613,14 @@ export function KeysSection({
 						onCancel={() => setOpenRow(null)}
 						onDelete={() => deleteKey(status.id)}
 						testid={`key-${status.id.toLowerCase()}`}
+						dimmed={label === "Dictation" && dictationService === "local"}
 					/>
 				))}
 				</fieldset>
 				{label === "Dictation" && <>
+					<DictationServerSettings focusAddress={initialRow === DICTATION_ADDRESS_ROW} dimmed={dictationService === "deepgram"} />
 					<DictationLanguageSetting />
-					<p data-testid="dictation-setup-hint" className="px-1 text-[11px] leading-relaxed text-muted-foreground/70">
+					<p data-testid="dictation-setup-hint" className={`px-1 text-[11px] leading-relaxed text-muted-foreground/70 ${dictationService === "local" ? "opacity-40" : ""}`}>
 						Create a <a
 							href="https://console.deepgram.com/"
 							target="_blank"

@@ -108,3 +108,23 @@ test("capture also waits for a write initiated as a pending read publishes its r
 	assert.equal(await store.getLanguage(), "multi");
 	off();
 });
+
+test("a language save sends the whole section, so the service, address and model survive", async () => {
+	const bodies: unknown[] = [];
+	const store = createDictationLanguageStore(async (_url, init) => {
+		if (init?.method === "PUT") {
+			bodies.push(JSON.parse(init.body as string));
+			return Response.json({ settings: { version: 1, dictation: JSON.parse(init.body as string) } });
+		}
+		return Response.json({
+			settings: { version: 1, dictation: { language: "pl", service: "local", url: "http://site:9000/v1", model: "small" } },
+			dictationDefaults: { service: "deepgram", url: "", model: "whisper-1" },
+		});
+	});
+	assert.deepEqual(await store.getDictation(), { language: "pl", service: "local" });
+	assert.equal(await store.save("multi"), true);
+	assert.deepEqual(bodies, [{ language: "multi", service: "local", url: "http://site:9000/v1", model: "small" }]);
+	assert.equal(await store.saveSettings({ service: undefined }), true);
+	assert.deepEqual(bodies.at(-1), { language: "multi", url: "http://site:9000/v1", model: "small" });
+	assert.deepEqual(await store.getDictation(), { language: "multi", service: "deepgram" }, "a cleared service falls back to the environment");
+});
