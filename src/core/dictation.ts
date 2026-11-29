@@ -116,6 +116,9 @@ export const DICTATION_SAMPLE_RATE = 16_000;
 /** A local recording stops by itself after 10 minutes, about 19.2 MB of audio. */
 export const LOCAL_DICTATION_MAX_SAMPLES = 10 * 60 * DICTATION_SAMPLE_RATE;
 
+/** The largest WAV the transcribe route accepts: the header and 10 minutes of samples. */
+export const LOCAL_DICTATION_MAX_WAV_BYTES = 44 + LOCAL_DICTATION_MAX_SAMPLES * 2;
+
 export const DICTATION_TIME_LIMIT = "Dictation stopped at 10 minutes";
 export const DICTATION_NO_ADDRESS = "Dictation needs a server address";
 export const DICTATION_UNREACHABLE = "Dictation server is not reachable";
@@ -123,8 +126,20 @@ export function dictationServerError(status: number): string {
 	return `Dictation server returned an error (${status})`;
 }
 
-/** Wraps captured 16-bit little-endian PCM frames as one mono WAV file. */
+/** True when the bytes start with the 44-byte header pcmToWav writes and hold an even number of data bytes. */
+export function isDictationWav(wav: Uint8Array): boolean {
+	if (wav.byteLength < 44) return false;
+	const ascii = (offset: number) => String.fromCharCode(...wav.subarray(offset, offset + 4));
+	const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+	const dataBytes = wav.byteLength - 44;
+	return ascii(0) === "RIFF" && ascii(8) === "WAVE" && ascii(12) === "fmt " && ascii(36) === "data" &&
+		view.getUint32(40, true) === dataBytes && dataBytes % 2 === 0;
+}
+
+/** Wraps captured 16-bit little-endian PCM frames as one mono WAV file.
+ *  A frame with an odd number of bytes is not 16-bit PCM and is refused. */
 export function pcmToWav(frames: readonly ArrayBufferView[], sampleRate = DICTATION_SAMPLE_RATE): Uint8Array<ArrayBuffer> {
+	if (frames.some((frame) => frame.byteLength % 2 !== 0)) throw new RangeError("16-bit PCM must have an even number of bytes");
 	const dataBytes = frames.reduce((total, frame) => total + frame.byteLength, 0);
 	const wav = new Uint8Array(44 + dataBytes);
 	const view = new DataView(wav.buffer);
