@@ -6,7 +6,8 @@
  * independent, so partial writes can never clobber each other.
  *
  *   section ∈ general | chat | agent | appearance | graph | compaction | cacheWarming | models | dictation
- *   Body: the complete desired section object. Parse + validate strictly
+ *   Body: the complete desired section object, except dictation, which
+ *   merges by field (an absent field keeps its value, null clears it). Parse + validate strictly
  *   (server/settings-body.ts): a bad shape/type is a 400 carrying the
  *   supported list where one exists. The chat and models sections
  *   additionally pass the catalog gate (validateChatSettings /
@@ -30,7 +31,7 @@
  * lands here.
  */
 
-import { isBuiltinThemeId, type AgentSettings, type AppearanceSettings, type ChatSettings, type ModelsSettings } from "@/src/core";
+import { isBuiltinThemeId, type AgentSettings, type AppearanceSettings, type ChatSettings, type DictationSettingsPatch, type ModelsSettings } from "@/src/core";
 import {
 	PROVIDERS_MANAGED_MESSAGE,
 	SETTINGS_SECTIONS,
@@ -40,6 +41,7 @@ import {
 	clampModelsLevels,
 	effectiveSettings,
 	fileAccessConfigurationError,
+	mergeDictationSettings,
 	promptOverrides,
 	providersReadOnly,
 	readSettingsRecord,
@@ -138,6 +140,8 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	// The agent section lands HEALED when orphaned prompt switches were
 	// found above (the healed copy) — after every write the record and
 	// file reality agree.
+	// The dictation section is the exception to replace-whole: it merges by
+	// field, so an absent field keeps its stored value and null clears it.
 	const sectionOut =
 		section === "chat"
 			? clampChatLevel(parsed.settings as ChatSettings, effectiveSettings().models.strong)
@@ -145,7 +149,9 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 				? clampModelsLevels(parsed.settings as ModelsSettings)
 				: section === "agent" && agentHealed
 					? agentHealed
-					: parsed.settings;
+					: section === "dictation"
+						? mergeDictationSettings(record.dictation, parsed.settings as DictationSettingsPatch)
+						: parsed.settings;
 
 	// Read-modify-write ONE section of the record; everything else rides
 	// along untouched (other sections, unknown keys — sanitize preserves).

@@ -45,6 +45,7 @@ export { PROVIDERS_MANAGED_MESSAGE, providersReadOnly, SHARED_PROVIDER_SECTIONS 
 export * from "./search.ts";
 export { authStore } from "../store/auth.ts";
 export * from "./settings-body.ts";
+export * from "./stt.ts";
 export { fileAccessConfigurationError } from "./file-access.ts";
 export * from "./turn-liveness.ts";
 export * from "./turn-runs.ts";

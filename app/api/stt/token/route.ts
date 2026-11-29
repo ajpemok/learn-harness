@@ -12,10 +12,17 @@
  * NOTE: the key needs ≥ Member permission in the Deepgram console to call
  * /auth/grant (their docs, token-based auth FAQ) — plain read/transcribe
  * keys return FORBIDDEN here.
+ *
+ * When the resolved dictation service (the stored setting, else the
+ * environment default) is Local Server, the route answers 204 with no body:
+ * no token is needed, so the page's pre-mint logs no failed request.
  */
-import { keyValue } from "@/src/server";
+import { keyValue, settingsStore, sttTarget } from "@/src/server";
 
 export async function GET() {
+	if (sttTarget(settingsStore.readSettings()?.dictation, process.env).service === "local") {
+		return new Response(null, { status: 204 });
+	}
 	const key = keyValue("DEEPGRAM_API_KEY");
 	if (!key) {
 		return Response.json(

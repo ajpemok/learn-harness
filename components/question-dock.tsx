@@ -551,7 +551,7 @@ function QuestionDockForm({
 			doSubmit();
 			return;
 		}
-		void finishDictation().then(doSubmit);
+		void finishDictation().then(doSubmit, () => {});
 	};
 	const captureRequest = (): AnswerRequest => {
 		const { sel, other, confIdx } = formValues.current;

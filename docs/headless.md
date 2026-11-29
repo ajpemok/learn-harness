@@ -132,6 +132,64 @@ apply. A cancelled, expired or completed attempt requires a new sign-in.
 Copilot and Grok retain their existing device-code flows. A subscription failure
 does not silently switch to API-key billing.
 
+## Local Dictation
+
+Dictation can use any OpenAI-compatible transcription server instead of Deepgram.
+The server must accept `POST <address>/audio/transcriptions` with the multipart
+fields `file` (one 16 kHz, mono, 16-bit WAV), `model`, `response_format=json` and
+an optional `language`, and reply with JSON that has a `text` field. A regional
+language such as `en-AU` is sent as `en`. Multilingual sends no language, so the
+server detects it. The app server does not follow redirects and reads at most
+1 MiB of the reply.
+
+Set the address with `LH_STT_URL` in Compose, for example
+`http://192.168.1.10:8000/v1`, or in Settings > Providers > Dictation > Server
+Address. A filled-in Settings field overrides the environment value, and an empty
+field falls back to it. An `LH_STT_URL` that is not an http or https address
+counts as unset. When `LH_STT_URL` is set, Local Server is the default service;
+Dictation Service in the same group can still choose Deepgram.
+
+`LH_STT_API_KEY` is sent as `Authorization: Bearer <key>` only to the address
+`LH_STT_URL` sets, compared after removing a trailing slash. A different Server
+Address in Settings receives no `Authorization` header, so the key cannot be sent
+to an address typed into Settings.
+
+The browser sends the recording to Learn Harness, and the app server forwards it
+to the speech server, because a page on a public HTTPS origin cannot call a plain
+LAN address. The speech server must therefore be reachable from the app
+container. The app server keeps the audio in memory, writes nothing to disk and
+does not log it.
+
+When dictation starts, the browser asks the app server whether the speech server
+answers while the microphone opens. The app server sends `GET <address>/models`
+with a 3-second deadline. Any HTTP reply counts as reachable, whatever its
+status. When the request fails or times out, dictation stops at once, discards
+the audio and shows `Dictation server is not reachable`.
+
+A recording in which no audio rose above the meter's floor (-50 dB) is not sent,
+and inserts nothing. A recording stops by itself at 10 minutes, shows
+`Dictation stopped at 10 minutes` and is then transcribed. The app server accepts
+one `audio/wav` body of at most 19,200,044 bytes (the header and 10 minutes of
+samples). The body must be the WAV the browser writes: a 44-byte header whose RIFF
+size matches the body, then 16-bit PCM, one channel, 16,000 Hz. The route answers
+415 for another type, 413 for a larger body or one unlike its `Content-Length`, and
+400 for any other WAV or a body that is not a WAV. The app's proxy buffers the
+request body, up to 26 MiB, before the route runs, so a client sees the 413 after
+it has sent the body, not while it is still uploading.
+
+The app server waits up to 90 seconds for the speech server, and a cancel in the
+browser aborts that request. When the speech server is off or does not answer in
+time, dictation shows `Dictation server is not reachable`. Any other failed reply
+shows `Dictation server returned an error (<status>)`. In both cases the browser
+discards the recording and the dictation control returns to idle with the error
+shown. The next press starts a new recording. When the server address is cleared
+during a recording, the stop shows `Dictation needs a server address` and discards
+the recording, and pressing the main dictation button then opens Settings at the
+Server Address row. A submit made while the recording
+is still being transcribed waits for it. When that transcription fails or is
+cancelled, the submit sends nothing and the draft stays in its field. A later
+submit sends the draft as usual.
+
 ## HTTPS Proxy Configuration
 
 Set `LH_PUBLIC_ORIGIN` to the exact external HTTPS origin, for example
@@ -155,6 +213,9 @@ existing infrastructure repository.
 | `LH_SOURCES_DIR` | `/data/sources` | Canonical study-file boundary; desktop behaviour is unchanged when unset |
 | `LH_PUBLIC_ORIGIN` | Unset | Approved external HTTPS origin |
 | `LH_ALLOWED_HOSTS` | Unset | Explicit external hostnames admitted by the browser API guard |
+| `LH_STT_URL` | Unset | Base address of an OpenAI-compatible transcription server; when set to an http or https address, Local Server is the default dictation service |
+| `LH_STT_MODEL` | `whisper-1` | Model name sent to the transcription server |
+| `LH_STT_API_KEY` | Unset | Optional bearer key, read on the server only and sent only to the `LH_STT_URL` address |
 | `CHROME_PATH` | `/usr/bin/chromium` | Browser used for on-demand demo checks |
 
 ## Operation and Acceptance

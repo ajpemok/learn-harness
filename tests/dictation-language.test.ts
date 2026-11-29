@@ -47,7 +47,8 @@ describe("Nova-3 dictation language contract", () => {
 	it("rejects invalid API values and drops invalid stored preferences", () => {
 		assert.deepEqual(parseDictationSettingsBody({}), { ok: true, settings: {} });
 		assert.deepEqual(parseDictationSettingsBody({ language: "multi" }), { ok: true, settings: { language: "multi" } });
-		for (const value of [null, [], "pl", { language: "xx" }, { language: null }, { language: 3 }]) {
+		assert.deepEqual(parseDictationSettingsBody({ language: null }), { ok: true, settings: { language: null } }, "null clears the stored language");
+		for (const value of [null, [], "pl", { language: "xx" }, { language: 3 }]) {
 			assert.equal(parseDictationSettingsBody(value).ok, false);
 		}
 		for (const dictation of [null, [], "pl", { language: "xx" }, { language: 3 }]) {

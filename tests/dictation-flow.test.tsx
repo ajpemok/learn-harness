@@ -81,7 +81,8 @@ async function fixture(language: "pl" | "en" = "pl", delayedRead?: Promise<Respo
 			assert.equal(url, "/api/settings/dictation");
 			assert.equal(init?.method, "PUT");
 			if (state.nextWrite) { const response = state.nextWrite; state.nextWrite = undefined; return response; }
-			state.record = { ...state.record, dictation: JSON.parse(init.body as string) };
+			// The route merges a dictation write by field.
+			state.record = { ...state.record, dictation: { ...state.record.dictation, ...JSON.parse(init.body as string) } };
 			return Response.json({ settings: state.record });
 		},
 	})) {
@@ -307,7 +308,7 @@ test("cancel while settings load does not open a microphone or socket later", as
 	assert.equal(Socket.all.length, 0);
 });
 
-test("reopening settings during a save shares its busy state and rejects a competing selection", async () => {
+test("reopening settings during a save shares its busy state, and a second selection applies after the first", async () => {
 	const f = await fixture();
 	await f.mount();
 	const write = deferred<Response>();
@@ -316,11 +317,16 @@ test("reopening settings during a save shares its busy state and rejects a compe
 	await act(async () => { first = f.setting.save("multi"); });
 	await f.remount();
 	assert.equal(f.setting.saving, true);
-	assert.equal(await f.setting.save("en"), false, "a different selection cannot inherit another write's success");
+	let second!: Promise<boolean>;
+	await act(async () => { second = f.setting.save("en"); });
+	assert.equal(f.setting.saving, true);
 	f.state.record.dictation = { language: "multi" };
-	await act(async () => { write.resolve(Response.json({ settings: f.state.record })); await first; });
+	await act(async () => { write.resolve(Response.json({ settings: f.state.record })); });
+	assert.equal(await first, true);
+	assert.equal(await second, true, "the second selection is queued, not refused");
 	assert.equal(f.setting.saving, false);
-	assert.equal(f.setting.language, "multi");
+	assert.equal(f.setting.language, "en", "the later selection wins");
+	assert.equal(f.state.record.dictation?.language, "en");
 });
 
 test("a confirmed save applies to capture even when subsequent settings GET requests would fail", async () => {
