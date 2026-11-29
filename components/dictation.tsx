@@ -579,8 +579,9 @@ export function useDictation({ append, destination = "primary", disabled = false
 		const gen = ++genRef.current;
 		let language: DictationLanguage;
 		let service: DictationService;
+		let url: string;
 		try {
-			({ language, service } = await getDictation());
+			({ language, service, url } = await getDictation());
 		} catch (e) {
 			if (gen !== genRef.current) return;
 			setError(e instanceof Error ? e.message : "Dictation language unavailable");
@@ -588,6 +589,12 @@ export function useDictation({ append, destination = "primary", disabled = false
 			return;
 		}
 		if (gen !== genRef.current) return;
+		// Like the keyless Deepgram case, a missing address fails before the mic opens.
+		if (service === "local" && !url) {
+			setError(DICTATION_NO_ADDRESS);
+			cleanup();
+			return;
+		}
 		serviceRef.current = service;
 		languageRef.current = language;
 
@@ -710,7 +717,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 			const text = data.text.trim();
 			if (text) bufferRef.current.push(text);
 		} catch (e) {
-			if (gen !== genRef.current) return; // canceled: the request was aborted
+			if (gen !== genRef.current) return; // cancelled: the request was aborted
 			setError(e instanceof Error ? e.message : "transcription unavailable");
 		}
 		cleanup();

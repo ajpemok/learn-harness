@@ -54,6 +54,8 @@ class Worklet {
 
 interface Sent { url: string; init: RequestInit }
 
+const SITE = "http://192.168.1.10:8000/v1";
+
 const globals = globalThis as Record<string, unknown>;
 let restore: (() => void) | undefined;
 let dispose: (() => Promise<void>) | undefined;
@@ -123,7 +125,7 @@ async function record(f: Awaited<ReturnType<typeof fixture>>, ...frames: Int16Ar
 }
 
 test("Local Server records in memory, shows the spinner while transcribing, and inserts the text once", async () => {
-	const f = await fixture({ language: "en-AU", service: "local" });
+	const f = await fixture({ language: "en-AU", service: "local", url: SITE });
 	const reply = deferred<Response>();
 	f.state.reply = reply.promise;
 	await record(f, new Int16Array([1, 2, 3]), new Int16Array([4, 5]));
@@ -146,7 +148,7 @@ test("Local Server records in memory, shows the spinner while transcribing, and 
 });
 
 test("Esc while recording discards the audio without a request", async () => {
-	const f = await fixture({ service: "local" });
+	const f = await fixture({ service: "local", url: SITE });
 	await record(f, new Int16Array([1, 2, 3]));
 	await act(async () => { f.dictation.cancel(); });
 	assert.equal(f.dictation.phase, "idle");
@@ -155,7 +157,7 @@ test("Esc while recording discards the audio without a request", async () => {
 });
 
 test("Esc while transcribing aborts the request and inserts nothing", async () => {
-	const f = await fixture({ service: "local" });
+	const f = await fixture({ service: "local", url: SITE });
 	const reply = deferred<Response>();
 	f.state.reply = reply.promise;
 	await record(f, new Int16Array([1]));
@@ -170,7 +172,7 @@ test("Esc while transcribing aborts the request and inserts nothing", async () =
 });
 
 test("an empty transcript inserts nothing and shows no error", async () => {
-	const f = await fixture({ service: "local" });
+	const f = await fixture({ service: "local", url: SITE });
 	f.state.reply = Promise.resolve(Response.json({ text: "" }));
 	await record(f, new Int16Array([0, 0]));
 	await act(async () => { f.dictation.toggle(); });
@@ -180,7 +182,7 @@ test("an empty transcript inserts nothing and shows no error", async () => {
 });
 
 test("the route's message becomes the button's error", async () => {
-	const f = await fixture({ service: "local" });
+	const f = await fixture({ service: "local", url: SITE });
 	f.state.reply = Promise.resolve(Response.json({ message: DICTATION_NO_ADDRESS }, { status: 503 }));
 	await record(f, new Int16Array([1]));
 	await act(async () => { f.dictation.toggle(); });
@@ -194,7 +196,7 @@ test("the route's message becomes the button's error", async () => {
 });
 
 test("a recording stops by itself at 10 minutes and is transcribed", async () => {
-	const f = await fixture({ service: "local" });
+	const f = await fixture({ service: "local", url: SITE });
 	await record(f, new Int16Array(LOCAL_DICTATION_MAX_SAMPLES - 1));
 	assert.equal(f.dictation.phase, "recording");
 	assert.equal(f.state.transcribes.length, 0);
@@ -231,4 +233,13 @@ test("a Deepgram selection keeps the socket path even when the environment defau
 	assert.deepEqual(f.state.appends, ["Cześć"]);
 	assert.equal(f.state.transcribes.length, 0);
 	assert.ok(f.state.tokens >= 1);
+});
+
+test("without an address from either source the run fails before the microphone opens", async () => {
+	const f = await fixture({ service: "local" }, { service: "deepgram", url: "", model: "whisper-1" });
+	await act(async () => { f.dictation.toggle(); });
+	assert.equal(f.dictation.phase, "idle");
+	assert.equal(f.dictation.error, DICTATION_NO_ADDRESS);
+	assert.equal(Worklet.all.length, 0);
+	assert.equal(f.state.transcribes.length, 0);
 });

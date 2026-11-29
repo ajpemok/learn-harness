@@ -121,10 +121,10 @@ test("a language save sends the whole section, so the service, address and model
 			dictationDefaults: { service: "deepgram", url: "", model: "whisper-1" },
 		});
 	});
-	assert.deepEqual(await store.getDictation(), { language: "pl", service: "local" });
+	assert.deepEqual(await store.getDictation(), { language: "pl", service: "local", url: "http://site:9000/v1" });
 	assert.equal(await store.save("multi"), true);
 	assert.deepEqual(bodies, [{ language: "multi", service: "local", url: "http://site:9000/v1", model: "small" }]);
 	assert.equal(await store.saveSettings({ service: undefined }), true);
 	assert.deepEqual(bodies.at(-1), { language: "multi", url: "http://site:9000/v1", model: "small" });
-	assert.deepEqual(await store.getDictation(), { language: "multi", service: "deepgram" }, "a cleared service falls back to the environment");
+	assert.deepEqual(await store.getDictation(), { language: "multi", service: "deepgram", url: "http://site:9000/v1" }, "a cleared service falls back to the environment");
 });

@@ -133,10 +133,11 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 		}
 	}
 
-	/** The confirmed language and the service a recording uses. */
-	async function getDictation(): Promise<{ language: DictationLanguage; service: DictationService }> {
+	/** The confirmed language, the service a recording uses and the Local Server address. */
+	async function getDictation(): Promise<{ language: DictationLanguage; service: DictationService; url: string }> {
 		const language = await getLanguage();
-		return { language, service: resolveDictation(snapshot.section, snapshot.defaults ?? FALLBACK_DEFAULTS).service };
+		const { service, url } = resolveDictation(snapshot.section, snapshot.defaults ?? FALLBACK_DEFAULTS);
+		return { language, service, url };
 	}
 
 	return {
