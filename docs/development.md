@@ -53,6 +53,9 @@ Nonsecret settings are deltas in `<data root>/settings.json`; absent values reso
 | Provider API-key variables | Optional, selected-provider dependent; UI names are in `src/core/auth-keys.ts`. |
 | `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `OLLAMA_API_KEY` | Optional search adapters. Without a Settings pin, the first keyed engine wins: Tavily → Brave → Exa → Firecrawl → Ollama. A pinned engine requires its own key; no silent fallback. Ollama search is hosted at ollama.com, not a local model server. Page fetching is independent; research can fetch known URLs without a search key. |
 | `DEEPGRAM_API_KEY` | Optional dictation token minting. |
+| `LH_STT_URL` | Optional base address of an OpenAI-compatible transcription server, for example `http://192.168.1.10:8000/v1`. When set, Local Server is the default dictation service. Settings can override it. |
+| `LH_STT_MODEL` | Model name sent to that server; default `whisper-1`. Settings can override it. |
+| `LH_STT_API_KEY` | Optional bearer key for that server, read on the server only. |
 | `CHROME_PATH` | Chrome/Chromium executable fallback for demo verification; Electron's browser helper is primary. No extra Chromium is downloaded. |
 | `LH_ALLOWED_HOSTS` | Browser-only mode: extra host names the API accepts besides `localhost` and IP addresses. Comma-separated, case-insensitive, port ignored, no wildcards. |
 
