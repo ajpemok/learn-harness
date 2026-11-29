@@ -12,7 +12,9 @@
  * `Content-Type: audio/wav`, at most 10 minutes long. 200 {text}, or {message}
  * with a failure status: 415 for another content type, 413 for a body over the
  * cap or unlike its Content-Length, 400 for a body that is not such a WAV. The
- * audio is held in memory only and never logged.
+ * app's proxy buffers the body, up to its 26 MiB `proxyClientMaxBodySize`,
+ * before this handler runs, so the 413 comes after the upload. The audio is
+ * held in memory only and never logged.
  */
 import {
 	DICTATION_NO_ADDRESS,

@@ -605,7 +605,7 @@ test("switching the service to Deepgram in Settings pre-mints the next token the
 	assert.deepEqual(Socket.all[0]!.protocols, ["bearer", "test-token"]);
 });
 
-test("a late transcript goes to the question field the run started in, as with Deepgram", async () => {
+test("a transcript goes to the question field the run started in after that field releases its claim, as with Deepgram", async () => {
 	for (const service of ["local", "deepgram"] as const) {
 		const f = await fixture(service === "local" ? { service, url: SITE } : { service });
 		const first: string[] = [];
@@ -614,7 +614,7 @@ test("a late transcript goes to the question field the run started in, as with D
 		await act(async () => { f.dictation.toggle(); });
 		if (service === "deepgram") await act(async () => { Socket.all[0]!.open(); Socket.all[0]!.final("Hello there."); });
 		else await act(async () => { Worklet.all[0]!.audio(loud(1000)); });
-		// The question field unmounts before the transcript arrives.
+		// The question field releases its claim before the transcript arrives.
 		f.state.claimed = undefined;
 		await f.render();
 		await act(async () => { f.dictation.toggle(); });

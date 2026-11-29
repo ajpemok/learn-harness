@@ -356,7 +356,11 @@ describe("the reachability check", () => {
 	});
 });
 
-/** Serves the transcribe route over real HTTP, as `next start` does. */
+/** Serves the transcribe route handler over real HTTP, without the Next proxy.
+ *  In the app the proxy buffers a request body, up to the 26 MiB
+ *  `proxyClientMaxBodySize`, before the handler runs, so these requests show
+ *  what the handler does with a body, not when a client still uploading sees
+ *  the 413. */
 async function routeServer(POST: (request: Request) => Promise<Response>) {
 	const server = createServer((req, res) => {
 		const headers = new Headers();
@@ -534,13 +538,13 @@ describe("the transcribe and settings routes", () => {
 		assert.equal(server.received.length, 0);
 	});
 
-	it("over real HTTP, a declared oversized body is refused before it is sent and an actual oversized body is cut off", async () => {
+	it("over real HTTP, the handler rejects a declared or an actual body above the cap with 413 and accepts one at the cap", async () => {
 		const server = await started();
 		writeSettings({ version: 1, dictation: { service: "local", url: server.url } });
 		const send = await routeServer(POST);
 		const declared = await send({ "Content-Type": "audio/wav", "Content-Length": LOCAL_DICTATION_MAX_WAV_BYTES + 1 }, 1024 * 1024, false);
 		assert.equal(declared.status, 413);
-		assert.ok(declared.written < LOCAL_DICTATION_MAX_WAV_BYTES, "the reply came before the body was sent");
+		assert.ok(declared.written < LOCAL_DICTATION_MAX_WAV_BYTES, "the handler answers a declared oversized body without reading it");
 		const actual = await send({ "Content-Type": "audio/wav", "Transfer-Encoding": "chunked" }, LOCAL_DICTATION_MAX_WAV_BYTES + 1);
 		assert.equal(actual.status, 413);
 		const atCap = pcmToWav([new Int16Array(LOCAL_DICTATION_MAX_SAMPLES)]);
