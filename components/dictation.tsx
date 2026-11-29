@@ -5,11 +5,12 @@ import { Loader2Icon, MicIcon } from "lucide-react";
 import { useSettingsDialog } from "@/components/settings/settings-dialog";
 import { Hint } from "@/components/ui/hint";
 import {
-	deepgramListenUrl, DICTATION_NO_ADDRESS, DICTATION_TIME_LIMIT, LOCAL_DICTATION_MAX_SAMPLES, pcmToWav,
+	deepgramListenUrl, DICTATION_NO_ADDRESS, DICTATION_TIME_LIMIT, DICTATION_UNREACHABLE, dictationServerError,
+	LOCAL_DICTATION_MAX_SAMPLES, pcmToWav,
 	type DictationLanguage, type DictationService,
 } from "@/src/core";
 import { useDictationLanguage } from "@/components/dictation-preference";
-import { DICTATION_ADDRESS_ROW } from "@/components/dictation-service";
+import { DICTATION_ADDRESS_ROW, useDictationService } from "@/components/dictation-service";
 import { setDictationActive } from "@/components/dictation-state";
 import { dispatchFocusedPluginShortcut } from "@/components/plugin-input-focus";
 export { isDictationActive } from "@/components/dictation-state";
@@ -90,11 +91,17 @@ export { isDictationActive } from "@/components/dictation-state";
  *     indicator would stay lit) — hence the owner's optimistic meter.
  *
  * Local Server: the same capture and meter, but the PCM stays in memory.
- * There is no socket and no token. On stop the frames become one WAV file
- * that /api/stt/transcribe forwards to an OpenAI-compatible server, and the
- * reply's text flushes once like Deepgram's finals. A recording stops by
- * itself at 10 minutes. Esc discards the frames, or aborts the request
- * while it is in flight.
+ * There is no socket and no token. While the microphone opens, GET
+ * /api/stt/transcribe checks that the speech server answers; when it does
+ * not, the run ends at once and its audio is discarded. On stop the worklet
+ * flushes its last partial frame, the frames become one WAV file that POST
+ * /api/stt/transcribe forwards to an OpenAI-compatible server, and the
+ * reply's text flushes once like Deepgram's finals. A recording in which no
+ * frame rose above the meter floor is not sent. A recording stops by itself
+ * at 10 minutes, with a note rather than an error. A failed upload keeps the
+ * WAV: the next toggle sends it again and Esc discards it. A failed or
+ * cancelled transcription rejects finish(), so a waiting submit sends
+ * nothing.
  */
 
 /*
@@ -161,8 +168,10 @@ function registerController(id: symbol, controller: { primary: boolean; toggle: 
  *  DEEPGRAM_API_KEY) is the route's ONLY 503 — the raw message is
  *  dev-speak, so the error becomes the short client-authored line
  *  (zero-keys wave, owner 2026-09-25). */
-async function mintFreshToken(): Promise<string> {
+async function mintFreshToken(): Promise<string | null> {
 	const res = await fetch("/api/stt/token");
+	// The server's dictation service is Local Server: no token is needed.
+	if (res.status === 204) return null;
 	const data = (await res.json()) as { token?: string; message?: string };
 	if (!res.ok || !data.token) {
 		if (res.status === 503) throw new Error(DICTATION_KEYLESS);
@@ -180,14 +189,14 @@ async function mintFreshToken(): Promise<string> {
  *  failures are silently tolerated (a keyless pre-mint just doesn't warm). */
 export const WARM_TOKEN_TTL_MS = 3 * 60_000;
 
-export type WarmMinter = { mint: () => Promise<string>; refresh: () => void };
+export type WarmMinter = { mint: () => Promise<string | null>; refresh: () => void };
 
 export function createWarmMinter(
-	mint: () => Promise<string>,
+	mint: () => Promise<string | null>,
 	now: () => number = Date.now,
 	ttlMs: number = WARM_TOKEN_TTL_MS,
 ): WarmMinter {
-	let warm: { p: Promise<string>; at: number } | null = null;
+	let warm: { p: Promise<string | null>; at: number } | null = null;
 	const m: WarmMinter = {
 		mint: () => {
 			if (!warm || now() - warm.at > ttlMs) {
@@ -233,6 +242,33 @@ export function rmsToMeter(rms: number): number {
 	const db = 20 * Math.log10(rms);
 	const t = (db - METER_FLOOR_DB) / (METER_CEILING_DB - METER_FLOOR_DB);
 	return Math.max(0, Math.min(1, t));
+}
+
+/** True when a 16-bit frame's RMS rises above the meter floor (METER_FLOOR_DB). */
+export function frameAboveMeterFloor(frame: Int16Array): boolean {
+	if (frame.length === 0) return false;
+	let sumSquares = 0;
+	for (let i = 0; i < frame.length; i++) sumSquares += (frame[i]! / 0x8000) ** 2;
+	return rmsToMeter(Math.sqrt(sumSquares / frame.length)) > 0;
+}
+
+/** How long the Local Server stop waits for the worklet's flush acknowledgement. */
+export const WORKLET_FLUSH_TIMEOUT_MS = 250;
+
+/** Local Server: whether the speech server answers, asked of the app server.
+ *  Only a 502 from the route or a failed request means unreachable; any other
+ *  failure is left to the upload to report. */
+async function speechServerReachable(): Promise<boolean> {
+	try {
+		return (await fetch("/api/stt/transcribe")).status !== 502;
+	} catch {
+		return false;
+	}
+}
+
+/** A failed or cancelled Local Server transcription: a waiting finish() rejects with it. */
+function transcriptionStopped(): DOMException {
+	return new DOMException("Dictation transcription did not complete", "AbortError");
 }
 
 /**
@@ -313,6 +349,10 @@ export type Dictation = {
 	finishFor: (destinationId: string) => Promise<void>;
 	/** Terminal-state explanation, shown inside the wide button (cleared on the next start). */
 	error: string | null;
+	/** A note that is not a failure, such as the 10-minute stop (cleared on the next start). */
+	notice: string | null;
+	/** Local Server kept a failed upload's recording: the next toggle sends it again, Esc discards it. */
+	kept: boolean;
 	/** Latest observed RMS, 0..1 — sampled by the meter's own tick, never reset. */
 	levelRef: { current: number };
 	/** Not idle — from the click until the stop completes (the optimistic window). */
@@ -357,10 +397,14 @@ export function useDictation({ append, destination = "primary", disabled = false
 	const primary = destination === "primary";
 	const owner = useRef(Symbol("dictation")).current;
 	const { getDictation } = useDictationLanguage();
-	/** Only Deepgram keeps a warm token; Local Server never mints one. */
-	const warmDeepgram = useCallback(() => {
-		getDictation().then(({ service }) => { if (service === "deepgram") warmTokens.refresh(); }, () => {});
-	}, [getDictation]);
+	// A switch from Local Server to Deepgram in Settings pre-mints the next token then.
+	const resolvedService = useDictationService();
+	const lastServiceRef = useRef(resolvedService);
+	useEffect(() => {
+		if (resolvedService === undefined) return;
+		if (resolvedService === "deepgram" && lastServiceRef.current === "local") warmTokens.refresh();
+		lastServiceRef.current = resolvedService;
+	}, [resolvedService]);
 	const [phase, setPhaseState] = useState<DictationPhase>("idle");
 	const phaseRef = useRef<DictationPhase>("idle");
 	const setPhase = useCallback((next: DictationPhase) => {
@@ -372,6 +416,8 @@ export function useDictation({ append, destination = "primary", disabled = false
 	const disabledRef = useRef(disabled);
 	disabledRef.current = disabled;
 	const [error, setError] = useState<string | null>(null);
+	const [notice, setNotice] = useState<string | null>(null);
+	const [kept, setKept] = useState(false);
 	/** Latest RMS from the worklet — the meter samples this (dictate pattern). */
 	const levelRef = useRef(0);
 	/** Fresh fallback for the next start; a live run retains its own target. */
@@ -413,10 +459,20 @@ export function useDictation({ append, destination = "primary", disabled = false
 	const serviceRef = useRef<DictationService | null>(null);
 	const languageRef = useRef<DictationLanguage>("en");
 	/** Local Server: the whole recording, and the request that sends it. */
-	const pcmRef = useRef<ArrayBufferView[]>([]);
+	const pcmRef = useRef<Int16Array[]>([]);
 	const samplesRef = useRef(0);
+	/** Whether any captured frame rose above the meter floor. */
+	const heardRef = useRef(false);
 	const abortRef = useRef<AbortController | null>(null);
 	const stopRef = useRef<() => void>(() => {});
+	/** This run's reachability check, started beside the microphone. */
+	const reachRef = useRef<Promise<boolean> | null>(null);
+	/** Settles the stop's wait for the worklet's flush acknowledgement. */
+	const flushedRef = useRef<(() => void) | null>(null);
+	/** A failed upload's recording, sent again by the next toggle. */
+	const keptRef = useRef<{ wav: Uint8Array<ArrayBuffer>; language: DictationLanguage } | null>(null);
+	/** Set before a Local Server cleanup that did not transcribe: waiting finish() calls reject with it. */
+	const stoppedRef = useRef<DOMException | null>(null);
 
 	/** Flush into this run's fixed destination. Called exactly once at cleanup; the
 	 *  buffer clears itself so double-cleanup is a no-op. */
@@ -449,8 +505,13 @@ export function useDictation({ append, destination = "primary", disabled = false
 		pendingRef.current = [];
 		pcmRef.current = [];
 		samplesRef.current = 0;
+		heardRef.current = false;
+		reachRef.current = null;
+		flushedRef.current = null;
 		abortRef.current?.abort();
 		abortRef.current = null;
+		const stopped = stoppedRef.current;
+		stoppedRef.current = null;
 		for (const track of streamRef.current?.getTracks() ?? []) track.stop();
 		streamRef.current = null;
 		sourceRef.current?.disconnect();
@@ -470,7 +531,8 @@ export function useDictation({ append, destination = "primary", disabled = false
 			appendPendingRef.current = false;
 			appendFailureRef.current = failed;
 			if (failed) setError(failed.error instanceof Error ? failed.error.message : "Dictation transcript could not be applied");
-			if (recordingOwner === owner) {
+			// A kept Local Server recording holds the owner, so Esc reaches it and no other run starts.
+			if (recordingOwner === owner && !keptRef.current) {
 				recordingOwner = null;
 				recordingTarget = null;
 				setDictationActive(false);
@@ -480,9 +542,10 @@ export function useDictation({ append, destination = "primary", disabled = false
 			// fire-and-forget notification: send must see its controlled text.
 			for (const waiter of waitersRef.current.splice(0)) {
 				if (failed) waiter.reject(failed.error);
+				else if (stopped) waiter.reject(stopped);
 				else waiter.resolve();
 			}
-			if (warmNext) warmDeepgram();
+			if (warmNext) warmTokens.refresh();
 		};
 		if (appended && typeof (appended as PromiseLike<unknown>).then === "function") {
 			appendPendingRef.current = true;
@@ -490,7 +553,13 @@ export function useDictation({ append, destination = "primary", disabled = false
 			// Both branches consume the promise, including stop-without-finish.
 			void Promise.resolve(appended).then(() => complete(null), (error: unknown) => complete({ error }));
 		} else complete(failure);
-	}, [flush, owner, setPhase, warmDeepgram]);
+	}, [flush, owner, setPhase]);
+
+	/** Ends a Local Server run that did not transcribe: a waiting submit sends nothing. */
+	const stopLocal = useCallback((warmNext = true) => {
+		stoppedRef.current = transcriptionStopped();
+		cleanup(warmNext);
+	}, [cleanup]);
 
 	/** Open the Deepgram socket and wire its messages. `gen` guards staleness. */
 	const openSocket = useCallback(
@@ -540,6 +609,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 					reconnectsRef.current++;
 					mintFreshToken() // always FRESH — a stale warm token is the likely culprit
 						.then((t) => {
+							if (t === null) throw new Error("no token");
 							if (gen === genRef.current) openSocket(gen, t, language);
 						})
 						.catch(() => {
@@ -570,6 +640,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 		recordingTarget = target.append;
 		setDictationActive(true);
 		setError(null);
+		setNotice(null);
 		appendFailureRef.current = null;
 		setPhase("connecting");
 		reconnectsRef.current = 0;
@@ -603,9 +674,20 @@ export function useDictation({ append, destination = "primary", disabled = false
 		// mic is the long pole (macOS HAL + APM init) and gates everything —
 		// the token runs concurrently with it. 127.0.0.1 is a secure
 		// context, so getUserMedia works without TLS; macOS TCC prompts on
-		// first use. Local Server needs no token.
+		// first use. Local Server needs no token; it asks whether the speech
+		// server answers instead, beside the mic, and an unreachable server
+		// ends the run at once with nothing kept.
 		const tokenPromise = service === "deepgram" ? warmTokens.mint() : null;
 		tokenPromise?.catch(() => {}); // surfaced below; no unhandled rejection
+		if (service === "local") {
+			const reach = speechServerReachable();
+			reachRef.current = reach;
+			void reach.then((reachable) => {
+				if (reachable || gen !== genRef.current) return;
+				setError(DICTATION_UNREACHABLE);
+				stopLocal();
+			});
+		}
 		const micPromise = navigator.mediaDevices.getUserMedia({
 			audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
 		});
@@ -632,12 +714,22 @@ export function useDictation({ append, destination = "primary", disabled = false
 				const msg = e.data as { type: string; rms?: number; buffer?: ArrayBuffer };
 				if (msg.type === "level") {
 					levelRef.current = msg.rms ?? 0; // never reset to zero (dictate pattern)
+				} else if (msg.type === "flushed") {
+					flushedRef.current?.();
 				} else if (msg.type === "audio" && service === "local") {
-					const frame = msg.buffer!;
-					pcmRef.current.push(ArrayBuffer.isView(frame) ? frame : new Uint8Array(frame));
-					samplesRef.current += frame.byteLength / 2;
+					// The WAV holds the cap exactly: the frame that crosses it is cut.
+					const room = LOCAL_DICTATION_MAX_SAMPLES - samplesRef.current;
+					if (room <= 0) return;
+					const data = msg.buffer!;
+					const whole = ArrayBuffer.isView(data)
+						? new Int16Array(data.buffer, data.byteOffset, data.byteLength >> 1)
+						: new Int16Array(data);
+					const frame = whole.length > room ? whole.subarray(0, room) : whole;
+					pcmRef.current.push(frame);
+					samplesRef.current += frame.length;
+					if (!heardRef.current && frameAboveMeterFloor(frame)) heardRef.current = true;
 					if (samplesRef.current >= LOCAL_DICTATION_MAX_SAMPLES && phaseRef.current === "recording") {
-						setError(DICTATION_TIME_LIMIT);
+						setNotice(DICTATION_TIME_LIMIT);
 						stopRef.current();
 					}
 				} else if (msg.type === "audio") {
@@ -677,7 +769,10 @@ export function useDictation({ append, destination = "primary", disabled = false
 		}
 		let token: string;
 		try {
-			token = await tokenPromise;
+			// A warm 204 from before a switch to Deepgram is no token: mint again.
+			const minted = (await tokenPromise) ?? (await mintFreshToken());
+			if (minted === null) throw new Error("token unavailable");
+			token = minted;
 		} catch (e) {
 			if (gen !== genRef.current) return;
 			setError(e instanceof Error ? e.message : "token unavailable");
@@ -690,38 +785,100 @@ export function useDictation({ append, destination = "primary", disabled = false
 		openSocket(gen, token, language);
 	}, [openSocket, cleanup, getDictation, owner, primary, setPhase]);
 
-	/** Local Server: send the whole recording once and flush the reply's text.
-	 *  Silence returns an empty transcript, which inserts nothing. */
-	const transcribe = useCallback(async (gen: number) => {
-		const frames = pcmRef.current;
-		pcmRef.current = [];
-		samplesRef.current = 0;
-		if (frames.length === 0) {
+	/** Local Server: send one WAV and flush the reply's text. A failed upload
+	 *  keeps the WAV for the next toggle, except when there is no address. */
+	const upload = useCallback(async (gen: number, wav: Uint8Array<ArrayBuffer>, language: DictationLanguage) => {
+		const controller = new AbortController();
+		abortRef.current = controller;
+		let failure: string | null = null;
+		try {
+			const res = await fetch(`/api/stt/transcribe?language=${encodeURIComponent(language)}`, {
+				method: "POST",
+				headers: { "Content-Type": "audio/wav" },
+				body: wav,
+				signal: controller.signal,
+			});
+			const data = (await res.json().catch(() => null)) as { text?: unknown; message?: unknown } | null;
+			if (gen !== genRef.current) return;
+			if (res.ok && typeof data?.text === "string") {
+				const text = data.text.trim();
+				if (text) bufferRef.current.push(text);
+			} else if ((res.status === 502 || res.status === 503) && typeof data?.message === "string") {
+				// The route's own report of the speech server or the missing address.
+				failure = data.message;
+			} else {
+				failure = dictationServerError(res.status);
+			}
+		} catch {
+			if (gen !== genRef.current) return; // cancelled: the request was aborted
+			failure = DICTATION_UNREACHABLE;
+		}
+		if (failure === null) {
+			keptRef.current = null;
+			setKept(false);
 			cleanup();
 			return;
 		}
-		const controller = new AbortController();
-		abortRef.current = controller;
-		try {
-			const res = await fetch(`/api/stt/transcribe?language=${encodeURIComponent(languageRef.current)}`, {
-				method: "POST",
-				headers: { "Content-Type": "audio/wav" },
-				body: pcmToWav(frames),
-				signal: controller.signal,
+		const keep = failure !== DICTATION_NO_ADDRESS;
+		keptRef.current = keep ? { wav, language } : null;
+		setKept(keep);
+		setError(failure);
+		stopLocal();
+	}, [cleanup, stopLocal]);
+
+	/** Local Server stop: flush the worklet, then send the recording unless it was silent. */
+	const transcribe = useCallback(async (gen: number) => {
+		const worklet = workletRef.current;
+		if (worklet) {
+			// Frames that arrive before the acknowledgement join the recording in order.
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					clearTimeout(timer);
+					if (flushedRef.current === done) flushedRef.current = null;
+					resolve();
+				};
+				const timer = setTimeout(done, WORKLET_FLUSH_TIMEOUT_MS);
+				flushedRef.current = done;
+				try {
+					worklet.port.postMessage({ type: "flush" });
+				} catch {
+					done();
+				}
 			});
-			const data = (await res.json().catch(() => ({}))) as { text?: unknown; message?: unknown };
 			if (gen !== genRef.current) return;
-			if (!res.ok || typeof data.text !== "string") {
-				throw new Error(typeof data.message === "string" ? data.message : `transcribe route ${res.status}`);
-			}
-			const text = data.text.trim();
-			if (text) bufferRef.current.push(text);
-		} catch (e) {
-			if (gen !== genRef.current) return; // cancelled: the request was aborted
-			setError(e instanceof Error ? e.message : "transcription unavailable");
+			worklet.disconnect();
+			if (workletRef.current === worklet) workletRef.current = null;
 		}
-		cleanup();
-	}, [cleanup]);
+		const frames = pcmRef.current;
+		const heard = heardRef.current;
+		pcmRef.current = [];
+		samplesRef.current = 0;
+		// No frame rose above the meter floor: nothing to transcribe, and no error.
+		if (!heard) {
+			cleanup();
+			return;
+		}
+		const reachable = await reachRef.current;
+		if (gen !== genRef.current) return;
+		if (reachable === false) {
+			setError(DICTATION_UNREACHABLE);
+			stopLocal();
+			return;
+		}
+		await upload(gen, pcmToWav(frames), languageRef.current);
+	}, [cleanup, stopLocal, upload]);
+
+	/** Sends the kept recording again into the run's original destination. */
+	const retry = useCallback(() => {
+		const kept = keptRef.current;
+		if (!kept) return;
+		setError(null);
+		setNotice(null);
+		appendFailureRef.current = null;
+		serviceRef.current = "local";
+		setPhase("stopping");
+		void upload(++genRef.current, kept.wav, kept.language);
+	}, [setPhase, upload]);
 
 	const stop = useCallback(() => {
 		const gen = genRef.current;
@@ -730,17 +887,18 @@ export function useDictation({ append, destination = "primary", disabled = false
 
 		// Mic dies FIRST — no more audio enqueues (dictate pattern). The
 		// per-run nodes die with it; the AudioContext stays (mitigation C).
+		// Local Server keeps the worklet until it has flushed its last frame.
 		for (const track of streamRef.current?.getTracks() ?? []) track.stop();
 		streamRef.current = null;
 		sourceRef.current?.disconnect();
 		sourceRef.current = null;
-		workletRef.current?.disconnect();
-		workletRef.current = null;
-
 		if (serviceRef.current === "local") {
 			void transcribe(gen);
 			return;
 		}
+		workletRef.current?.disconnect();
+		workletRef.current = null;
+
 		const ws = wsRef.current;
 		if (ws && ws.readyState === WebSocket.OPEN) {
 			try {
@@ -761,13 +919,21 @@ export function useDictation({ append, destination = "primary", disabled = false
 	stopRef.current = stop;
 
 	const cancel = useCallback(() => {
-		if (phaseRef.current === "idle") return;
+		const discarding = keptRef.current !== null;
+		if (phaseRef.current === "idle" && !discarding) return;
 		// Discard first, teardown second — cleanup() flushes, and the now-empty
 		// buffer makes that flush a no-op. Also kills a "stopping" run: the
 		// flush already underway is abandoned (its timer is cleared inside).
 		bufferRef.current = [];
-		cleanup();
-	}, [cleanup]);
+		// Esc also discards a kept Local Server recording and its error.
+		keptRef.current = null;
+		if (discarding) {
+			setKept(false);
+			setError(null);
+		}
+		if (serviceRef.current === "local") stopLocal();
+		else cleanup();
+	}, [cleanup, stopLocal]);
 
 	const finishCurrent = useCallback((): Promise<void> => {
 		return new Promise((resolve, reject) => {
@@ -796,25 +962,31 @@ export function useDictation({ append, destination = "primary", disabled = false
 	}, [finish, primary]);
 
 	const toggleFor = useCallback((destination?: DictationDestination) => {
-		if (phaseRef.current === "idle") void start(destination);
-		else if (phaseRef.current === "recording" || phaseRef.current === "connecting") stop();
+		// A kept Local Server recording is sent again before any new run can start.
+		if (phaseRef.current === "idle") {
+			if (keptRef.current) retry();
+			else void start(destination);
+		} else if (phaseRef.current === "recording" || phaseRef.current === "connecting") stop();
 		// Focus chooses where to START. An active run always stops into its
 		// original destination, even after focus moves to a different field.
-	}, [start, stop]);
+	}, [retry, start, stop]);
 	const toggle = useCallback(() => toggleFor(), [toggleFor]);
 
 	// One shared pair of shortcut listeners, regardless of widget count:
 	// focused plugin control first, otherwise core fallback; Esc always
 	// cancels the actual recording owner rather than the focused widget.
 	useEffect(() => {
-		warmDeepgram(); // pre-mint at mount (mitigation D) — silent if keyless
+		warmTokens.refresh(); // pre-mint at mount (mitigation D) — silent if keyless
 		return () => {
 			// Navigation cancels capture: invalidate every pending await before
 			// releasing resources, and never append into a different page's input.
+			// A kept Local Server recording is dropped with the page.
 			bufferRef.current = [];
-			cleanup(false);
+			keptRef.current = null;
+			if (serviceRef.current === "local") stopLocal(false);
+			else cleanup(false);
 		};
-	}, [cleanup, warmDeepgram]);
+	}, [cleanup, stopLocal]);
 	useEffect(() => registerController(owner, { primary, toggle, cancel }), [owner, primary, toggle, cancel]);
 
 	return {
@@ -823,6 +995,8 @@ export function useDictation({ append, destination = "primary", disabled = false
 		toggleFor,
 		finishFor,
 		error,
+		notice,
+		kept,
 		levelRef,
 		active: phase !== "idle",
 		toggle,
@@ -831,6 +1005,13 @@ export function useDictation({ append, destination = "primary", disabled = false
 		cancel,
 		clearError: () => setError(null),
 	};
+}
+
+/** The idle button's tooltip: the error, with the retry and discard keys when
+ *  Local Server kept the recording, else the note, else "Dictate". */
+export function dictationHint(error: string | null, notice: string | null, kept: boolean): string {
+	if (error && kept) return `${error}. Press again to retry, or Esc to discard.`;
+	return error ?? notice ?? "Dictate";
 }
 
 /**
@@ -846,7 +1027,7 @@ export function useDictation({ append, destination = "primary", disabled = false
  *             (full text in the tooltip), cleared on the next click.
  */
 export function DictationBar({ dictation, disabled = false }: { dictation: Dictation; disabled?: boolean }) {
-	const { phase, error, levelRef, toggle, active, clearError, blocked } = dictation;
+	const { phase, error, notice, kept, levelRef, toggle, active, clearError, blocked } = dictation;
 	const { open: openSettings } = useSettingsDialog();
 	/** The keyless click (zero-keys wave, owner dictation trio): the errored
 	 *  idle button deep-links Settings → Keys → the Deepgram row and clears
@@ -900,7 +1081,7 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 		return (
 			<Hint
 				// The error line truncates in the button; its tooltip reveals it.
-				label={error ?? "Dictate"}
+				label={dictationHint(error, notice, kept)}
 				action={error ? undefined : "toggle-dictation"}
 				side="top"
 			>
@@ -918,12 +1099,12 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 						}
 					}}
 					disabled={disabled || blocked}
-					aria-label={error ? `Dictation failed: ${error}` : "Start Dictation"}
+					aria-label={error ? `Dictation failed: ${error}` : notice ?? "Start Dictation"}
 					data-testid="dictation-toggle"
 					className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-border/50 bg-card/50 text-xs text-muted-foreground/70 shadow-lg backdrop-blur transition-colors hover:border-border hover:text-muted-foreground"
 				>
 					<MicIcon className="size-3.5" />
-					<span className="max-w-full truncate">{error ?? "Dictate"}</span>
+					<span className="max-w-full truncate">{error ?? notice ?? "Dictate"}</span>
 				</button>
 			</Hint>
 		);
