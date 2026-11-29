@@ -21,6 +21,7 @@ import { useOptionalInteractionLayers } from "../interaction-layers";
 import { isInteractionScopeEligible } from "../plugin-input-focus";
 import {
 	KEYBOARD_ACTIONS,
+	defaultBinding,
 	eventBinding,
 	formatBinding,
 	loadOverrides,
@@ -127,7 +128,7 @@ export function KeyboardSection() {
 						<p className="mb-1 text-xs tracking-widest text-muted-foreground/70">{label}</p>
 						<div className="flex flex-col gap-2">
 							{actions.map((def) => {
-								const effective = overrides[def.id] ?? def.binding;
+								const effective = overrides[def.id] ?? defaultBinding(def);
 								return (
 									<SettingsRow
 										key={def.id}

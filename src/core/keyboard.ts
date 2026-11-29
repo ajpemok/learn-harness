@@ -49,6 +49,9 @@ export interface KeyActionDef {
 	label: string;
 	scope: KeyScope;
 	binding: string;
+	/** The default in an ordinary browser, for a chord browsers never pass
+	 *  to a page (Ctrl/Cmd+N, T and W). Read defaults through defaultBinding. */
+	browserBinding?: string;
 	/** Display-only (cheat sheet) — contextual keys a SURFACE owns (the
 	 *  question dock's row machine); never dispatched from the registry,
 	 *  so they can't leak to pages where the surface isn't mounted. */
@@ -67,9 +70,9 @@ export const KEYBOARD_ACTIONS: readonly KeyActionDef[] = [
 	// walk the filtered list, Enter opens (first match when nothing
 	// walked) — see sidebar.tsx's search input.)
 	{ id: "jump-graph", label: "Graph View", scope: "global", binding: "mod+g" },
-	{ id: "new-session", label: "New Session", scope: "global", binding: "mod+n" },
+	{ id: "new-session", label: "New Session", scope: "global", binding: "mod+n", browserBinding: "mod+shift+o" },
 	{ id: "rename-session", label: "Rename Session", scope: "chat", binding: "f2" },
-	{ id: "toggle-user-thinking", label: "Toggle All Your Thinking", scope: "chat", binding: "mod+t" },
+	{ id: "toggle-user-thinking", label: "Toggle All Your Thinking", scope: "chat", binding: "mod+t", browserBinding: "alt+t" },
 	{ id: "toggle-question-thread", label: "Question · Ask for a Nudge (Side Thread)", scope: "chat", binding: "mod+j" },
 	// Mod+F is surface-scoped: graph node search and session text Find share
 	// one action/binding. Only the currently mounted surface listens.
@@ -124,13 +127,26 @@ export function saveOverrides(overrides: KeymapOverrides): void {
 	window.dispatchEvent?.(new window.Event(KEYMAP_CHANGED_EVENT));
 }
 
+/** True in an ordinary browser. The desktop app's preload bridge sets
+ *  `window.lh`; a browser has none. False during server rendering. */
+export function isBrowserRuntime(): boolean {
+	return typeof window !== "undefined" && !(window as { lh?: unknown }).lh;
+}
+
+/** An action's default binding in this runtime. Every reader of a default
+ *  goes through here. Bindings render only on the client (in closed dialogs
+ *  and hover tooltips), so the server's desktop default never reaches markup. */
+export function defaultBinding(def: KeyActionDef): string {
+	return isBrowserRuntime() ? def.browserBinding ?? def.binding : def.binding;
+}
+
 /** The live key map: defaults with user overrides applied. */
 export function effectiveKeymap(): Map<string, KeyAction> {
 	const overrides = loadOverrides();
 	const map = new Map<string, KeyAction>();
 	for (const def of KEYBOARD_ACTIONS) {
 		if (def.displayOnly) continue; // surface-owned, never dispatched
-		const binding = overrides[def.id] ?? def.binding;
+		const binding = overrides[def.id] ?? defaultBinding(def);
 		if (typeof binding === "string" && binding) map.set(binding, def.id);
 	}
 	return map;
@@ -146,7 +162,7 @@ export function bindingForAction(id: KeyAction): string {
 	const overrides = loadOverrides();
 	const def = KEYBOARD_ACTIONS.find((a) => a.id === id);
 	if (!def) return "";
-	return overrides[id] ?? def.binding;
+	return overrides[id] ?? defaultBinding(def);
 }
 
 /**

@@ -7,7 +7,7 @@ import { afterEach, describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import type { Root } from "react-dom/client";
 import { KeyboardSection } from "../components/settings/keyboard-section.tsx";
-import { actionForBinding, eventBinding, loadOverrides } from "../src/core/keyboard.ts";
+import { actionForBinding, eventBinding, formatBinding, loadOverrides } from "../src/core/keyboard.ts";
 
 const { window, document } = parseHTML("<html><body></body></html>");
 const storage = new Map<string, string>();
@@ -89,5 +89,20 @@ describe("keyboard rebind shares layout normalization with dispatch", () => {
 		await click(host, "kbd-rebind-find");
 		await press({ key: "л", code: "KeyK" });
 		assert.deepEqual(loadOverrides(), { find: "л" });
+	});
+});
+
+describe("browser defaults in Settings > Keyboard", () => {
+	it("a browser row shows the browser default, and a saved override still wins", async () => {
+		const host = await mount();
+		const row = () => host.querySelector(`[data-testid="kbd-row-toggle-user-thinking"] kbd`)!.textContent;
+		assert.equal(row(), formatBinding("alt+t"));
+		assert.equal(host.querySelector(`[data-testid="kbd-row-new-session"] kbd`)!.textContent, formatBinding("mod+shift+o"));
+		await click(host, "kbd-rebind-toggle-user-thinking");
+		await press({ key: "e", code: "KeyE", ctrlKey: true, shiftKey: true });
+		assert.deepEqual(loadOverrides(), { "toggle-user-thinking": "mod+shift+e" });
+		assert.equal(row(), formatBinding("mod+shift+e"));
+		assert.equal(actionForBinding("mod+shift+e"), "toggle-user-thinking");
+		assert.equal(actionForBinding("alt+t"), undefined);
 	});
 });
