@@ -979,7 +979,10 @@ export function AgentSection({
 						onChange={(includeReasoning) => onCompactionChange({ ...compaction, includeReasoning })}
 					/>
 				</SettingsRow>
-				<SettingsRow label="Reuse Prompt Cache for Compaction Summaries">
+				<SettingsRow
+					label="Reuse Prompt Cache for Compaction Summaries"
+					hint="Direct Anthropic API only. Sends the summary request after the cached conversation, so most of its input is billed at the cache-read rate. Uses the text summary when the cache cannot be reused."
+				>
 					<Toggle
 						label="Reuse Prompt Cache for Compaction Summaries"
 						testid="toggle-prefix-summary"
@@ -987,7 +990,10 @@ export function AgentSection({
 						onChange={(prefixSummary) => onCompactionChange({ ...compaction, prefixSummary })}
 					/>
 				</SettingsRow>
-				<SettingsRow label="Keep Prompt Cache Warm While Idle">
+				<SettingsRow
+					label="Keep Prompt Cache Warm While Idle"
+					hint="Direct Anthropic API only. Sends a small billed request before the cache expires while a window is open. Sends nothing when the cache lifetime already covers the time below."
+				>
 					<Toggle
 						label="Keep Prompt Cache Warm While Idle"
 						testid="toggle-cache-warming"
@@ -1021,7 +1027,10 @@ export function AgentSection({
 						}}
 					/>
 				</SettingsRow>
-				<SettingsRow label="Compact Before Cache Expires">
+				<SettingsRow
+					label="Compact Before Cache Expires"
+					hint="Direct Anthropic API only. Compacts an idle session above the threshold below shortly before its cache expires, so the next turn rewrites a smaller cache."
+				>
 					<Toggle
 						label="Compact Before Cache Expires"
 						testid="toggle-idle-compaction"

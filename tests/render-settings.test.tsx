@@ -234,6 +234,21 @@ describe("AgentSection (thin SSR)", () => {
 		assert.ok(tagOf(off, "toggle-prefix-summary").includes(`aria-label="${label}"`));
 		assert.ok(tagOf(render({ prefixSummary: true }), "toggle-prefix-summary").includes('aria-checked="true"'));
 	});
+	it("each cache switch carries its exact hint under its label", () => {
+		const html = renderToStaticMarkup(<AgentSection
+			agent={undefined} models={undefined} graph={undefined} compaction={undefined} cacheWarming={undefined}
+			onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} onCacheWarmingChange={() => true}
+		/>);
+		const rows: [string, string, string][] = [
+			["Reuse Prompt Cache for Compaction Summaries", "Direct Anthropic API only. Sends the summary request after the cached conversation, so most of its input is billed at the cache-read rate. Uses the text summary when the cache cannot be reused.", "toggle-prefix-summary"],
+			["Keep Prompt Cache Warm While Idle", "Direct Anthropic API only. Sends a small billed request before the cache expires while a window is open. Sends nothing when the cache lifetime already covers the time below.", "toggle-cache-warming"],
+			["Compact Before Cache Expires", "Direct Anthropic API only. Compacts an idle session above the threshold below shortly before its cache expires, so the next turn rewrites a smaller cache.", "toggle-idle-compaction"],
+		];
+		for (const [label, hint, toggle] of rows) {
+			const labelAt = html.indexOf(`>${label}</span>`), hintAt = html.indexOf(`>${hint}</span>`), toggleAt = html.indexOf(`data-testid="${toggle}"`);
+			assert.ok(labelAt >= 0 && hintAt > labelAt && toggleAt > hintAt, label);
+		}
+	});
 	it("Models exposes worker concurrency with exact help text and an unset default of 8", () => {
 		const render = (agent: { workerRequestConcurrency?: number } | undefined) => renderToStaticMarkup(
 			<AgentSection agent={agent} models={undefined} graph={undefined} compaction={undefined} onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} />,
