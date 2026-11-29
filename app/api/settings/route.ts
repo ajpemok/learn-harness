@@ -8,17 +8,26 @@
  *         "factory default", never guessed server-side) or 200
  *         {settings: null} on first boot.
  *
+ * `dictationDefaults` carries the LH_STT_URL and LH_STT_MODEL defaults and
+ * the default service they imply, so the browser can resolve the dictation
+ * service. LH_STT_API_KEY is never part of it.
+ *
  * Section writes go through PUT /api/settings/[section]; the chat defaults
  * also remain writable via the legacy /api/settings/defaults alias.
  * Resolution to concrete values is the client's/core's job
  * (core/settings-resolution.ts resolveSettings — browser-safe).
  */
 
+import { dictationEnvDefaults } from "@/src/core";
 import { settingsStore, fileAccessConfigurationError } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
 	const fileAccessError = fileAccessConfigurationError();
-	return Response.json({ settings: settingsStore.readSettings(), ...(fileAccessError ? { fileAccessError } : {}) });
+	return Response.json({
+		settings: settingsStore.readSettings(),
+		dictationDefaults: dictationEnvDefaults(process.env),
+		...(fileAccessError ? { fileAccessError } : {}),
+	});
 }
