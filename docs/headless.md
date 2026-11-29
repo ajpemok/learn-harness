@@ -170,18 +170,22 @@ A recording in which no audio rose above the meter's floor (-50 dB) is not sent,
 and inserts nothing. A recording stops by itself at 10 minutes, shows
 `Dictation stopped at 10 minutes` and is then transcribed. The app server accepts
 one `audio/wav` body of at most 19,200,044 bytes (the header and 10 minutes of
-samples) and answers 415 for another type, 413 for a larger body or one unlike its
-`Content-Length`, and 400 for a body that is not a 16-bit WAV.
+samples). The body must be the WAV the browser writes: a 44-byte header whose RIFF
+size matches the body, then 16-bit PCM, one channel, 16,000 Hz. The route answers
+415 for another type, 413 for a larger body or one unlike its `Content-Length`, and
+400 for any other WAV or a body that is not a WAV. The app's proxy buffers the
+request body, up to 26 MiB, before the route runs, so a client sees the 413 after
+it has sent the body, not while it is still uploading.
 
 The app server waits up to 60 seconds for the speech server, and a cancel in the
 browser aborts that request. When the speech server is off or does not answer in
 time, dictation shows `Dictation server is not reachable`. Any other failed reply
 shows `Dictation server returned an error (<status>)`. In both cases the browser
-keeps the recording: pressing the dictation button or its shortcut again sends
-the same recording, and Esc discards it. A new recording can start only after the
-kept one is sent or discarded. Leaving the page drops it. A submit made while the
-recording is still being transcribed waits for it, and a failed transcription
-sends nothing.
+discards the recording and the dictation control returns to idle with the error
+shown. The next press starts a new recording. A submit made while the recording
+is still being transcribed waits for it. When that transcription fails or is
+cancelled, the submit sends nothing and the draft stays in its field. A later
+submit sends the draft as usual.
 
 ## HTTPS Proxy Configuration
 
