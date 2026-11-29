@@ -115,6 +115,12 @@ Sub-agents, side chats and image preparation are not recorded.
 It keeps only requests to the direct Anthropic provider (`anthropic`) on the Anthropic Messages API, the route `cacheReplayRoute` accepts.
 A request on any other route deletes the chat's entry, so other API providers, OpenRouter's Claude models, subscription connections, the Claude Code CLI and custom endpoints always use the text request.
 
+The capture runs only while at least one of `compaction.prefixSummary`, `cacheWarming.enabled` and `compaction.idleCompaction` is on.
+Each turn decides this once, from the settings it resolves before its compaction gate.
+When all three are off, the turn deletes the chat's entry and sends its requests without the capture on every route.
+It creates no entry, sweeps nothing, reads no settings and clones no options per request, makes no credential lookup or hash for a capture, and sets no idle timer at settle.
+A switch turned on applies from the first request of the next turn.
+
 Each new request deletes the chat's entry before it is handed to the provider stream, so a request that throws at dispatch leaves nothing readable.
 At dispatch the capture reads the retention and thinking level the conversation engine applies.
 An unset retention setting resolves as Pi resolves it: `long` when `PI_CACHE_RETENTION` is `long`, otherwise `short`.
@@ -264,7 +270,8 @@ A refresh never moves that time, and a turn that settles without sending a reque
 #### When the Timer Fires
 
 When a turn settles, the server reads the chat's capture.
-It sets one timer at Pi's refresh moment (`getCacheWarmingDelayMs`): 90% of the cache lifetime after the capture's last send, at least ten seconds before expiry.
+A turn that ran with all three cache switches off captured nothing and sets no timer; see [The Captured Request](#the-captured-request).
+Otherwise the server sets one timer at Pi's refresh moment (`getCacheWarmingDelayMs`): 90% of the cache lifetime after the capture's last send, at least ten seconds before expiry.
 That is 270 seconds for a five-minute entry and 54 minutes for a one-hour entry.
 With no capture, or when that moment has already passed, it sets no timer.
 While a turn runs for the chat or the server drains for shutdown, settling schedules nothing.

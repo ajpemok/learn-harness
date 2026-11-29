@@ -128,7 +128,8 @@ test("real conversation wiring inherits live Strong retention without changing t
 		return faux.streamSimple(m, c, options);
 	};
 	piModels().setProvider(createProvider({ id, models: [entry, { ...entry, id: "strong-model" }], auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } }, api: { stream, streamSimple: stream } }));
-	const record: UserSettings = { version: 1, graph: { enabled: false }, models: { strong: { model: { provider: id, id: "strong-model" }, cacheRetention: "long" } } };
+	// A cache switch is on, so the turn captures its requests.
+	const record: UserSettings = { version: 1, graph: { enabled: false }, compaction: { prefixSummary: true }, models: { strong: { model: { provider: id, id: "strong-model" }, cacheRetention: "long" } } };
 	writeSettings(record);
 	const chat = chatStore.createChat("Synthetic cache-retention test");
 	chatStore.saveSettings(chat.id, { model: { provider: id, id: "chat-model" } });

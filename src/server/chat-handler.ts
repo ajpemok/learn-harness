@@ -59,7 +59,7 @@ import { hasProbeDone, hasUnresolvedQuestion, pendingPluginQuestionOf, pluginQue
 import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight, type CompactionDeps } from "./compaction.ts";
-import { captureRequests, lastRequestOf } from "./last-request.ts";
+import { captureRequests, clearLastRequest, lastRequestOf } from "./last-request.ts";
 import { awaitCacheRefresh, cancelCacheIdle, holdCacheIdle, scheduleCacheIdle, type CacheIdleHost } from "./cache-idle.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
 import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
@@ -741,11 +741,17 @@ async function admitChatInput(
 	// through an engine repeats the writing context, retention and reasoning
 	// steps. The capture reads the retention and thinking level the engine
 	// applies from the same sources the engine does.
+	// The turn decides once, from the settings it resolved at its gate, whether
+	// it captures its requests and schedules the idle check at settle. With
+	// the three cache switches off it does neither on any route, and the
+	// chat's earlier capture is cleared, so no older request stays readable.
+	const cacheCapture = effective.compaction.prefixSummary || effective.cacheWarming.enabled || effective.compaction.idleCompaction;
+	if (!cacheCapture) clearLastRequest(chatId);
 	const strongRetention = retentionForSlot("strong");
-	const engine: PiEngine = {
+	const engine: PiEngine = cacheCapture ? {
 		...conversationEngine,
 		streamFn: captureRequests(chatId, conversationEngine.streamFn, () => ({ retention: strongRetention(), level: conversationEngine.level })),
-	};
+	} : conversationEngine;
 	// Provider-qualified stamp (model slots wave): matches the price table's
 	// provider:id keys.
 	const modelId = `${engine.model.provider}:${engine.model.id}`;
@@ -1026,7 +1032,8 @@ async function admitChatInput(
 					kickCompaction(() => settleCompactionDeps(chatId), chatId);
 				// THE IDLE CACHE POLICY (cache-idle.ts): time the warm-or-compact
 				// check for just before the captured request's cache entry expires.
-				scheduleCacheIdle(chatId, cacheIdleHost);
+				// A turn that captured nothing sets no timer.
+				if (cacheCapture) scheduleCacheIdle(chatId, cacheIdleHost);
 			},
 		});
 		// The turn is now a live background object: register it so any view
