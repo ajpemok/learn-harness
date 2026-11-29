@@ -340,7 +340,11 @@ export function Chat({
 		if (!attempt) return false;
 		setPreparationError(undefined);
 		try {
-			const input = await attempt.finalize(async () => { await finishDictation(); return capture(); });
+			const input = await attempt.finalize(async () => {
+				// The dictation control shows its own failure: a rejected finish only stops the send.
+				await finishDictation().catch(() => { throw new DOMException("Dictation did not finish", "AbortError"); });
+				return capture();
+			});
 			const prepared = await attempt.prepare(input, submissionLive.current.nativeMessages);
 			if (!prepared) return false;
 			attempt.check();

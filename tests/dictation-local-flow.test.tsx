@@ -8,6 +8,8 @@ import {
 import { notifySettingsSaved } from "../components/settings-signal.ts";
 import { useDictationLanguage } from "../components/dictation-preference.ts";
 import { isDictationActive, useDictationActive } from "../components/dictation-state.ts";
+import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { PluginStandardComposer } from "../components/plugin-composer.tsx";
 import {
 	DICTATION_NO_ADDRESS,
 	DICTATION_TIME_LIMIT,
@@ -95,6 +97,8 @@ let dispose: (() => Promise<void>) | undefined;
 
 async function fixture(dictation: UserSettings["dictation"], defaults?: DictationDefaults, options: {
 	settingsRead?: Promise<void>;
+	/** Renders a plugin's standard composer, with its own recorder, in place of the page's bar. */
+	pluginComposer?: boolean;
 } = {}) {
 	const dom = parseHTML("<html><body><div id='root'></div></body></html>");
 	const state = {
@@ -113,6 +117,9 @@ async function fixture(dictation: UserSettings["dictation"], defaults?: Dictatio
 		reply: undefined as (() => Promise<Response>) | undefined,
 		appends: [] as string[],
 		claimed: undefined as ((text: string) => void) | undefined,
+		/** The plugin composer's sends and reported errors. */
+		pluginSends: 0,
+		pluginErrors: [] as unknown[],
 	};
 	Socket.all = [];
 	Worklet.all = [];
@@ -147,6 +154,7 @@ async function fixture(dictation: UserSettings["dictation"], defaults?: Dictatio
 				state.record = { ...state.record, dictation: { ...state.record.dictation, ...JSON.parse(init.body as string) } };
 				return Response.json({ settings: state.record });
 			}
+			if (!url.startsWith("/api/stt/transcribe")) return new Response(null, { status: 404 });
 			if (url === "/api/stt/transcribe" && !init.method) {
 				state.reaches++;
 				return state.reach ? state.reach() : new Response(null, { status: 204 });
@@ -180,7 +188,15 @@ async function fixture(dictation: UserSettings["dictation"], defaults?: Dictatio
 		setting = useDictationLanguage();
 		// What the Language picker reads to lock itself.
 		locked = useDictationActive();
-		return <DictationBar dictation={latest} />;
+		return options.pluginComposer
+			? <InteractionLayersProvider><PluginStandardComposer
+				composer={{ value: "Draft", onChange() {}, onSend() { state.pluginSends++; } }}
+				model={{ value: undefined, onChange() {} }}
+				thinking={{ model: undefined, value: undefined, onChange() {} }}
+				dictation={{ onTranscript(text) { state.appends.push(text); } }}
+				onError={(error) => { state.pluginErrors.push(error); }}
+			/></InteractionLayersProvider>
+			: <DictationBar dictation={latest} />;
 	}
 	const root = createRoot(document.getElementById("root")!);
 	const render = async () => { await act(async () => { root.render(<Harness />); }); };
@@ -387,6 +403,56 @@ test("a failed transcription stops the waiting submit; a later submit with the r
 		restore = undefined;
 	}
 });
+
+test("two submits waiting on one upload settle together, as two waiting on one Deepgram stop do", async () => {
+	const settled: string[] = [];
+	const wait = () => {
+		finishDictation().then(() => settled.push("first"), () => settled.push("first rejected"));
+		finishDictation().then(() => settled.push("second"), () => settled.push("second rejected"));
+	};
+	const f = await fixture({ service: "local", url: SITE });
+	const reply = deferred<Response>();
+	f.state.reply = () => reply.promise;
+	await record(f, loud(1000));
+	await act(async () => { wait(); });
+	assert.equal(f.state.transcribes.length, 1, "one upload");
+	await act(async () => { reply.resolve(Response.json({ text: "Hello there." })); });
+	assert.deepEqual(settled, ["first", "second"]);
+	assert.deepEqual(f.state.appends, ["Hello there."], "the text lands once");
+
+	f.state.reply = () => Promise.resolve(Response.json({ message: DICTATION_UNREACHABLE }, { status: 502 }));
+	await record(f, loud(1000));
+	settled.length = 0;
+	await act(async () => { wait(); });
+	assert.deepEqual(settled, ["first rejected", "second rejected"]);
+	await f.unmount();
+	restore?.();
+	restore = undefined;
+
+	const g = await fixture({ service: "deepgram" });
+	await act(async () => { g.dictation.toggle(); });
+	await act(async () => { Socket.all[0]!.open(); Socket.all[0]!.final("Hello there."); });
+	settled.length = 0;
+	await act(async () => { wait(); });
+	await act(async () => { Socket.all[0]!.end(); });
+	assert.deepEqual(settled, ["first", "second"]);
+	assert.deepEqual(g.state.appends, ["Hello there."]);
+});
+
+test("a plugin composer's send stops quietly when its Local Server transcription fails", async () => {
+	const f = await fixture({ service: "local", url: SITE }, undefined, { pluginComposer: true });
+	f.state.reply = () => Promise.resolve(Response.json({ message: DICTATION_UNREACHABLE }, { status: 502 }));
+	await act(async () => { f.button().click(); });
+	await act(async () => { Worklet.all.at(-1)!.audio(loud(1000)); });
+	// The Send button submits the composer's form.
+	await act(async () => { document.querySelector('[data-testid="composer"]')!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })); });
+	await act(async () => { await new Promise((done) => setTimeout(done, 0)); });
+	assert.equal(f.state.transcribes.length, 1);
+	assert.equal(f.state.pluginSends, 0, "the send stops");
+	assert.deepEqual(f.state.pluginErrors, [], "no plugin callback error is reported");
+	assert.equal(f.button().getAttribute("aria-label"), `Dictation failed: ${DICTATION_UNREACHABLE}`, "the control shows the failure");
+});
+
 test("Deepgram still lets a pending submit go ahead after a lost connection, as on main", async () => {
 	const f = await fixture({ service: "deepgram" });
 	await act(async () => { f.dictation.toggle(); });

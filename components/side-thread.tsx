@@ -95,7 +95,10 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 	}, [state.messages, state.streamText]);
 	const submit = async () => {
 		if (state.answering || !isInteractionScopeEligible(inputRef.current, controller)) return;
-		if (dictation?.active) await dictation.finish();
+		if (dictation?.active) {
+			// The side control shows a failed dictation; the send just stops.
+			try { await dictation.finish(); } catch { return; }
+		}
 		if (!isInteractionScopeEligible(inputRef.current, controller)) return;
 		// A dictation flush updates the saved draft synchronously, before
 		// React commits its new prop. Never submit the pre-flush local text.

@@ -9,7 +9,10 @@ import type { SideThreadState } from "../components/use-side-thread.ts";
 let dispose: (() => Promise<void>) | undefined;
 afterEach(async () => { await dispose?.(); dispose = undefined; });
 
-async function fixture(recording: boolean, mode: "popover" | "panel" = "popover") {
+async function fixture(recording: boolean, mode: "popover" | "panel" = "popover", options: {
+	/** Replaces the successful finish, for a dictation that fails. */
+	finish?: () => Promise<void>;
+} = {}) {
 	const dom = parseHTML("<html><body><div id='root'></div></body></html>");
 	// Linkedom has no native oninput property; advertise modern input
 	// support so React does not select its legacy IE value-change polyfill.
@@ -34,9 +37,9 @@ async function fixture(recording: boolean, mode: "popover" | "panel" = "popover"
 		return <SideThreadBody state={state} draft={draft} readDraft={() => saved}
 			onDraftChange={(text) => { saved = text; }}
 			dictation={{ active, phase: active ? "recording" : "idle", blocked: false, error: null, levelRef,
-				toggle: () => { toggles++; }, finish: async () => {
+				toggle: () => { toggles++; }, finish: options.finish ?? (async () => {
 					finishes++; saved = "Dictated clarification"; setDraft(saved); setActive(false);
-				} }}
+				}) }}
 			onAsk={async (text) => { sent.push(text); return true; }} onStop={() => {}} onExpand={() => {}} onFloat={() => {}} onClose={() => {}} />;
 	}
 	dispose = async () => {
@@ -98,4 +101,22 @@ test("side input bars follow actual microphone level, not a decorative animation
 	assert.equal(meter().getAttribute("aria-valuenow"), "0");
 	assert.notEqual(meter().children[1]!.getAttribute("style"), loud);
 	assert.equal(f.mainSubmits(), 0); assert.deepEqual(f.sent, []);
+});
+
+test("a side Send whose dictation fails sends nothing and leaves no unhandled rejection", async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const f = await fixture(true, "popover", {
+			finish: () => Promise.reject(new DOMException("Dictation transcription did not complete", "AbortError")),
+		});
+		const send = document.querySelector<HTMLButtonElement>('[aria-label="Send side question"]')!;
+		await act(async () => { send.click(); });
+		await act(async () => { await new Promise((done) => setTimeout(done, 0)); });
+		assert.deepEqual(f.sent, []);
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
 });
