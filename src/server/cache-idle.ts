@@ -20,6 +20,11 @@
  * capture made under another credential than the one Pi resolves now is
  * cleared and never replayed.
  *
+ * Once the check finds a live capture, it reads the two switches before the
+ * credential lookup, the chat reread and the engine build. With both off it
+ * stops, and it also clears the capture when `compaction.prefixSummary` is
+ * off.
+ *
  * Timing uses the capture's monotonic clock (`performance.now()`), so a wall
  * clock change cannot move a timer or extend the warm window.
  *
@@ -72,6 +77,7 @@ import { connectedWindows } from "./events-stream.ts";
 import {
 	clearLastRequest,
 	credentialFingerprint,
+	holdLastRequest,
 	lastRequestOf,
 	monotonicNow,
 	refreshLastRequest,
@@ -283,6 +289,19 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 	// 1. No captured request is alive.
 	const captured = lastRequestOf(chatId, clock.now());
 	if (!captured) return stop();
+	// 2. Warming and idle compaction are both off. This test comes before the
+	// credential lookup, the chat reread and the engine build. With the
+	// cached-prefix summary also off, nothing reads the capture, so it is
+	// cleared.
+	// A running turn or compaction may still read the capture, so it stays
+	// for them and expires by its own timer.
+	const idleOff = (): boolean => {
+		const switches = host.settings();
+		if (switches.cacheWarming.enabled || switches.compaction.idleCompaction) return false;
+		if (!switches.compaction.prefixSummary && !isTurnRunning(chatId) && !compactionInFlight(chatId)) clearLastRequest(chatId, captured.generation);
+		return true;
+	};
+	if (idleOff()) return stop();
 	// The credential Pi resolves now. It is computed first, so no await
 	// separates the checks below from the refresh.
 	const credential = await credentialFingerprint(captured.model.provider);
@@ -291,13 +310,15 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 	const now = clock.now();
 	const entry = lastRequestOf(chatId, now);
 	if (!entry || entry.generation !== captured.generation) return stop();
-	// 2. A turn or a compaction owns the chat, or the server drains; the next
+	// The switches can change during the credential lookup.
+	if (idleOff()) return stop();
+	// 3. A turn or a compaction owns the chat, or the server drains; the next
 	// settle schedules again. A hold is tested immediately before the send
 	// below.
 	if (isTurnRunning(chatId) || compactionInFlight(chatId) || serverIsShuttingDown()) return stop();
-	// 3. No window is open, so nobody is about to resume.
+	// 4. No window is open, so nobody is about to resume.
 	if (connectedWindows() === 0) return stop();
-	// 4. The conversation still resolves to the captured model and may run
+	// 5. The conversation still resolves to the captured model and may run
 	// in the background.
 	const spec = host.conversationSpec(chatId);
 	if (!spec || !host.backgroundAllowed(spec.provider)) return stop();
@@ -308,9 +329,9 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 		return stop();
 	}
 	if (`${engine.model.provider}:${engine.model.id}` !== entry.modelId) return stop();
-	// 5. Settings are read fresh.
+	// 6. Settings are read fresh again.
 	const settings = host.settings();
-	// 6. Warm, under the credential that made the capture only.
+	// 7. Warm, under the credential that made the capture only.
 	if (warmable(state, entry, engine, settings.cacheWarming, now)) {
 		if (credential === undefined || credential !== entry.credential) {
 			console.warn(`[chat ${chatId}] the provider credential changed since the captured request; idle warming stops and the capture is cleared`);
@@ -322,7 +343,7 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 		if (cacheIdleHeld(chatId)) return retryWhileHeld(chatId, state, entry, now);
 		return refresh(chatId, state, entry, engine);
 	}
-	// 7. Compact once; nothing is scheduled after it. A held chat is checked
+	// 8. Compact once; nothing is scheduled after it. A held chat is checked
 	// again later. No await separates the hold test from starting the
 	// compaction.
 	if (settings.compaction.idleCompaction) {
@@ -331,7 +352,7 @@ async function decide(chatId: string, state: IdleState): Promise<void> {
 		compactIdle(chatId, host, settings.compaction.idleThresholdTokens);
 		return;
 	}
-	// 8. Otherwise nothing.
+	// 9. Otherwise nothing.
 	stop();
 }
 
@@ -393,6 +414,9 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 	const messageId = lastAssistantId(state.host.chatStore, chatId);
 	const sentAt = state.clock.now();
 	const dispatchedAt = Date.now();
+	// The capture outlives its old expiry until this refresh settles: a hit
+	// that returns after that moment still extends it.
+	const releaseCapture = holdLastRequest(chatId, entry.generation);
 	try {
 		let reply: AssistantMessage | undefined;
 		let failure: unknown;
@@ -434,6 +458,7 @@ async function refresh(chatId: string, state: IdleState, entry: LastRequest, eng
 		clearLastRequest(chatId, entry.generation);
 		release(chatId, state);
 	} finally {
+		releaseCapture?.();
 		clock.clearTimer(deadlineTimer);
 		if (abortTimer !== undefined) clock.clearTimer(abortTimer);
 		settle();

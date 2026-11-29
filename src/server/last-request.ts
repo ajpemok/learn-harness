@@ -19,6 +19,12 @@
  * so a wall clock change cannot extend it. `dispatchedAt` keeps the wall
  * clock time for records.
  *
+ * Each entry has a timer that removes it from the map when its cache
+ * expires, pending or published, so an expired conversation is not kept in
+ * memory until the next request. The timer is unref'd, moves with a refresh,
+ * is cleared when the entry is replaced or removed, and is cleared at server
+ * shutdown.
+ *
  * Each entry carries a generation number, so a reader that acted on one
  * capture can tell whether the chat's current capture is still the same one.
  * It also carries a SHA-256 fingerprint of the credential Pi resolved for the
@@ -44,6 +50,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { piModels } from "../agent/models.ts";
+import { onServerShutdown, serverIsShuttingDown } from "./shutdown.ts";
 
 /** What the conversation engine applies to the request being dispatched.
  * The capture sits outside the engine, so it reads these separately. */
@@ -146,12 +153,38 @@ export function cacheReplayRoute(model: Model<Api>): boolean {
 	return model.provider === "anthropic" && model.api === "anthropic-messages";
 }
 
+/** The timers that remove an entry when its cache expires. Tests inject
+ *  their own. */
+export interface ExpiryTimers {
+	setTimer(run: () => void, delayMs: number): unknown;
+	clearTimer(timer: unknown): void;
+}
+
+/** Real timers, unref'd so a pending removal never keeps the process
+ *  alive. */
+const systemTimers: ExpiryTimers = {
+	setTimer: (run, delayMs) => {
+		const timer = setTimeout(run, delayMs);
+		timer.unref?.();
+		return timer;
+	},
+	clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
+
 interface Entry {
 	request: Omit<LastRequest, "reply" | "credential">;
 	/** Set when the reply published the entry. */
 	reply?: AssistantMessage;
 	/** Set with `reply`. */
 	credential?: string;
+	/** The capture's monotonic clock. */
+	now: () => number;
+	timers: ExpiryTimers;
+	/** The timer that removes the entry at its expiry. */
+	expiry?: unknown;
+	/** The number of holds an in-flight cache refresh has on the entry.
+	 *  While held, an expired entry is not removed. */
+	held?: number;
 }
 
 // Next route handlers can load separate module instances, so the map and the
@@ -159,7 +192,70 @@ interface Entry {
 // compaction.ts).
 const g = globalThis as typeof globalThis & { __lhLastRequest?: Map<string, Entry>; __lhLastRequestGeneration?: number };
 function entries(): Map<string, Entry> {
-	return (g.__lhLastRequest ??= new Map());
+	if (!g.__lhLastRequest) {
+		g.__lhLastRequest = new Map();
+		onServerShutdown(clearExpiryTimers);
+	}
+	return g.__lhLastRequest;
+}
+
+/** Remove the chat's entry and clear its expiry timer. Creates no map when
+ *  none exists. */
+function remove(chatId: string): void {
+	const entry = g.__lhLastRequest?.get(chatId);
+	if (!entry) return;
+	if (entry.expiry !== undefined) entry.timers.clearTimer(entry.expiry);
+	entry.expiry = undefined;
+	g.__lhLastRequest!.delete(chatId);
+}
+
+/** Set the entry's timer for its expiry, replacing an earlier one. A timer
+ *  that fires before the expiry on the capture's clock is set again for the
+ *  rest. */
+function armExpiry(chatId: string, entry: Entry): void {
+	if (entry.expiry !== undefined) entry.timers.clearTimer(entry.expiry);
+	entry.expiry = undefined;
+	// A draining server sets no new timer; its entries go with the process.
+	if (serverIsShuttingDown()) return;
+	entry.expiry = entry.timers.setTimer(() => {
+		entry.expiry = undefined;
+		if (entries().get(chatId) !== entry) return;
+		// A held entry waits for its refresh, which extends or removes it.
+		if (entry.held) return;
+		if (entry.now() >= entry.request.expiresAt) remove(chatId);
+		else armExpiry(chatId, entry);
+	}, Math.max(0, entry.request.expiresAt - entry.now()));
+}
+
+/** Hold the chat's published entry of that generation while a cache refresh
+ * of it is in flight. The refresh was sent before the expiry, so a hit that
+ * returns after the old expiry still extends the entry. While held, the
+ * expiry timer, a sweep and a read leave an expired entry in place, and a
+ * read does not return it. Returns the release, which removes the entry when
+ * it is still expired and otherwise sets its timer again; a second call does
+ * nothing. Undefined when the chat has no published entry of that
+ * generation. */
+export function holdLastRequest(chatId: string, generation: number): (() => void) | undefined {
+	const entry = g.__lhLastRequest?.get(chatId);
+	if (!entry?.reply || entry.request.generation !== generation) return undefined;
+	entry.held = (entry.held ?? 0) + 1;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		entry.held = (entry.held ?? 1) - 1;
+		if (entry.held > 0 || g.__lhLastRequest?.get(chatId) !== entry) return;
+		if (entry.now() >= entry.request.expiresAt) remove(chatId);
+		else if (entry.expiry === undefined) armExpiry(chatId, entry);
+	};
+}
+
+/** Clear every entry's expiry timer (server shutdown). The entries stay. */
+function clearExpiryTimers(): void {
+	for (const entry of entries().values()) {
+		if (entry.expiry !== undefined) entry.timers.clearTimer(entry.expiry);
+		entry.expiry = undefined;
+	}
 }
 function nextGeneration(): number {
 	g.__lhLastRequestGeneration = (g.__lhLastRequestGeneration ?? 0) + 1;
@@ -198,10 +294,11 @@ export function monotonicNow(): number {
 	return performance.now();
 }
 
-/** Delete every entry whose cache lifetime has ended. */
+/** Delete every entry whose cache lifetime has ended, except one a refresh
+ *  holds. */
 function sweepExpired(now: number): void {
-	for (const [chatId, entry] of entries()) {
-		if (now >= entry.request.expiresAt) entries().delete(chatId);
+	for (const [chatId, entry] of [...entries()]) {
+		if (now >= entry.request.expiresAt && !entry.held) remove(chatId);
 	}
 }
 
@@ -220,21 +317,23 @@ function cacheEvidence(reply: AssistantMessage, model: Model<Api>): boolean {
 /** Wrap a stream function so each call records its request as the chat's
  * latest, then calls through unchanged. `engineState` returns the cache
  * retention and thinking level the engine applies to that request. `now` is
- * the monotonic clock (tests inject one). The agent receives the stream as
- * returned. The capture waits on its final result and on the credential
- * fingerprint, which it starts computing at dispatch. */
+ * the monotonic clock, and `timers` remove the entry at its expiry (tests
+ * inject both). The agent receives the stream as returned. The capture waits
+ * on its final result and on the credential fingerprint, which it starts
+ * computing at dispatch. */
 export function captureRequests(
 	chatId: string,
 	streamFn: StreamFunction,
 	engineState: () => EngineRequestState,
 	now: () => number = monotonicNow,
+	timers: ExpiryTimers = systemTimers,
 ): StreamFunction {
 	return (model, context, options) => {
 		const sentAt = now();
 		const dispatchedAt = Date.now();
 		sweepExpired(sentAt);
 		// Nothing older stays readable, even when the dispatch below throws.
-		entries().delete(chatId);
+		remove(chatId);
 		const state = engineState();
 		const retention = resolveRetention(state.retention);
 		const lifetime = getPromptCacheTtlMs(model, { cacheRetention: retention });
@@ -260,15 +359,19 @@ export function captureRequests(
 				retention,
 				level: state.level,
 			},
+			now,
+			timers,
 		};
 		entries().set(chatId, entry);
+		armExpiry(chatId, entry);
 		const settle = (reply: AssistantMessage | undefined, fingerprint: string | undefined) => {
-			// A newer dispatch, a clear or a sweep has replaced this entry.
+			// A newer dispatch, a clear, a sweep or the expiry timer has removed
+			// this entry.
 			if (entries().get(chatId) !== entry) return;
 			if (reply && fingerprint !== undefined && cacheEvidence(reply, model)) {
 				entry.reply = reply;
 				entry.credential = fingerprint;
-			} else entries().delete(chatId);
+			} else remove(chatId);
 		};
 		Promise.resolve()
 			.then(() => stream.result())
@@ -278,32 +381,34 @@ export function captureRequests(
 }
 
 /** The chat's latest published request while its cache lifetime lasts. An
- * expired entry is deleted on read. `now` is the monotonic clock. */
+ * expired entry is deleted on read, unless a refresh holds it. `now` is the monotonic clock. */
 export function lastRequestOf(chatId: string, now = monotonicNow()): LastRequest | undefined {
 	const entry = entries().get(chatId);
 	if (!entry) return undefined;
 	if (now >= entry.request.expiresAt) {
-		entries().delete(chatId);
+		if (!entry.held) remove(chatId);
 		return undefined;
 	}
 	return entry.reply && entry.credential !== undefined ? { ...entry.request, reply: entry.reply, credential: entry.credential } : undefined;
 }
 
 /** After a refresh of the chat's cache entry succeeded, move the published
- * entry's last send times to the refresh's and its expiry to the new send
- * time plus the entry's lifetime. `requestSentAt` stays. `sentAt` is on the
- * monotonic clock and `dispatchedAt` on the wall clock. Returns false and
- * changes nothing when the chat has no published entry of that generation. */
+ * entry's last send times to the refresh's, and its expiry and the timer
+ * that removes it to the new send time plus the entry's lifetime.
+ * `requestSentAt` stays. `sentAt` is on the monotonic clock and
+ * `dispatchedAt` on the wall clock. Returns false and changes nothing when
+ * the chat has no published entry of that generation. */
 export function refreshLastRequest(chatId: string, generation: number, sentAt: number, dispatchedAt = Date.now()): boolean {
 	const entry = entries().get(chatId);
 	if (!entry?.reply || entry.request.generation !== generation) return false;
 	entry.request = { ...entry.request, dispatchedAt, sentAt, expiresAt: sentAt + entry.request.lifetimeMs };
+	armExpiry(chatId, entry);
 	return true;
 }
 
 /** Forget the chat's captured request. With a generation, forget it only
  * when the current entry has that generation. */
 export function clearLastRequest(chatId: string, generation?: number): void {
-	if (generation !== undefined && entries().get(chatId)?.request.generation !== generation) return;
-	entries().delete(chatId);
+	if (generation !== undefined && g.__lhLastRequest?.get(chatId)?.request.generation !== generation) return;
+	remove(chatId);
 }

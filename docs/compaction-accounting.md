@@ -36,7 +36,7 @@ The fold reads the log in order and sorts it into four kinds of entry. A refresh
 
 An eligible turn is cold when its first call read nothing from the cache. Refresh and compaction attempt entries between two real turns do not affect eligibility. The row appears once a session has an eligible turn.
 
-**Extra cost** estimates what the cold turns cost beyond a warm start. For each cold turn, the shared prompt is the smaller of the previous real turn's last request and this turn's first request, each counted as fresh input plus cache reads plus cache writes. The fold reprices the first call as if the shared prompt had been read from the cache. Those tokens come out of cache writes first and then out of fresh input, and the one-hour write share shrinks in proportion. The extra cost is the actual price minus that price, and never below zero. The row appears when at least one cold turn exists and every cold turn could be priced.
+**Extra cost** estimates what the cold turns cost beyond a warm start. For each cold turn, the shared prompt is the smaller of the previous real turn's last request and this turn's first request, each counted as fresh input plus cache reads plus cache writes. The fold reprices the first call as if the shared prompt had been read from the cache. Those tokens come out of cache writes first and then out of fresh input, and the one-hour write share shrinks in proportion. The extra cost is the actual price minus that price, and never below zero. The row appears when at least one cold turn exists and every cold turn could be priced. The value starts with `~` because it is an estimate, for example `~$0.1234` on direct API turns and `~$0.1234 at API rates` on subscription and CLI turns.
 
 A cold turn stays counted but has no extra cost in any of these cases, and the row is then hidden:
 
@@ -51,7 +51,7 @@ Claude Code records short names such as `opus`, `sonnet`, `haiku` and `fable`. W
 
 **Cache refreshes** reads the number of refresh entries and, when all are priced, their summed cost. Priced refresh and compaction attempt entries add to the session total, and the total shows dollars when at least one real turn, refresh entry or compaction attempt entry is priced. Neither kind counts as a turn, an unpriced turn or subscription usage, and both are left out of the cache hit rate, the context meter and the Turns list. Compaction attempt entries have no row of their own and never count toward **Cache refreshes**.
 
-**Cold cache turns** and **Cache refreshes** report recorded usage. **Extra cost** is a counterfactual estimate, not a recorded charge. On subscription and CLI turns it uses API rates although no API charge was recorded. A cold first call can have causes other than cache expiry, such as a changed system prompt or tool list, or a request routed to another provider server. The extra cost assumes the whole shared prompt was reusable, so it can overstate what a warm cache would have saved.
+**Cold cache turns** and **Cache refreshes** report recorded usage. **Extra cost** is a counterfactual estimate, not a recorded charge. On subscription and CLI turns it uses API rates although no API charge was recorded. A cold first call can have causes other than cache expiry, such as a changed system prompt or tool list, or a request routed to another provider server. The extra cost assumes the whole shared prompt was reusable, so it can overstate what a warm cache would have saved. Subscription and CLI providers can also report a cache counter they did not measure as zero, so a turn can count as cold when it was not. The **Cache refreshes** amount is the recorded cost of the refresh calls and has no `~`.
 
 ## Prompt-cache retention
 
@@ -115,6 +115,12 @@ Sub-agents, side chats and image preparation are not recorded.
 It keeps only requests to the direct Anthropic provider (`anthropic`) on the Anthropic Messages API, the route `cacheReplayRoute` accepts.
 A request on any other route deletes the chat's entry, so other API providers, OpenRouter's Claude models, subscription connections, the Claude Code CLI and custom endpoints always use the text request.
 
+The capture runs only while at least one of `compaction.prefixSummary`, `cacheWarming.enabled` and `compaction.idleCompaction` is on.
+Each turn decides this once, from the settings it resolves before its compaction gate.
+When all three are off, the turn deletes the chat's entry and sends its requests without the capture on every route.
+It creates no entry, sweeps nothing, reads no settings and clones no options per request, makes no credential lookup or hash for a capture, and sets no idle timer at settle.
+A switch turned on applies from the first request of the next turn.
+
 Each new request deletes the chat's entry before it is handed to the provider stream, so a request that throws at dispatch leaves nothing readable.
 At dispatch the capture reads the retention and thinking level the conversation engine applies.
 An unset retention setting resolves as Pi resolves it: `long` when `PI_CACHE_RETENTION` is `long`, otherwise `short`.
@@ -157,7 +163,16 @@ It also records the wall clock time of the last send, for records only.
 An entry expires at its last send time plus the cache lifetime.
 A successful idle cache refresh moves the last send times to the refresh's and the expiry to the new send time plus the same lifetime.
 It never changes the conversation request's send time.
-A read deletes an expired entry, every new request deletes all expired entries, and deleting a session deletes its entry.
+Each entry, pending or readable, has a timer that deletes it when it expires, whether or not a window is open and whether or not another request is sent.
+A successful refresh moves that timer with the expiry.
+The timer is unref'd, so it never keeps the server process alive.
+Replacing, reading after expiry or clearing the entry clears its timer, and server shutdown clears every one.
+A draining server sets no timer for a new entry.
+A read also deletes an expired entry, every new request deletes all expired entries, and deleting a session deletes its entry.
+An idle cache refresh holds its entry from the send until it settles.
+The refresh was sent before the expiry, so a hit that returns after the old expiry still extends the entry.
+While held, an expired entry is not readable, and the timer, a read and a new request for another session leave it in place.
+When the refresh settles, the entry is deleted if it is still expired.
 
 #### When the Cached-Prefix Request Runs
 
@@ -259,8 +274,9 @@ A refresh never moves that time, and a turn that settles without sending a reque
 
 #### When the Timer Fires
 
-When a turn settles, the server reads the chat's capture.
-It sets one timer at Pi's refresh moment (`getCacheWarmingDelayMs`): 90% of the cache lifetime after the capture's last send, at least ten seconds before expiry.
+A turn that ran with all three cache switches off captured nothing, reads no capture at settle and sets no timer; see [The Captured Request](#the-captured-request).
+When any other turn settles, the server reads the chat's capture.
+Otherwise the server sets one timer at Pi's refresh moment (`getCacheWarmingDelayMs`): 90% of the cache lifetime after the capture's last send, at least ten seconds before expiry.
 That is 270 seconds for a five-minute entry and 54 minutes for a one-hour entry.
 With no capture, or when that moment has already passed, it sets no timer.
 While a turn runs for the chat or the server drains for shutdown, settling schedules nothing.
@@ -277,10 +293,16 @@ The server then logs a warning naming the chat, and the turn goes ahead.
 A refresh that settles later still records its usage under the message it noted before it was sent, and changes neither the capture nor the timer.
 Deleting the session clears the timer and aborts a refresh in flight, and server shutdown clears every timer and aborts every refresh.
 
-When the timer fires, the server first computes the fingerprint of the credential Pi resolves now.
+When the timer fires, the server first reads the chat's capture and stops when none is alive.
+It then reads the settings.
+When warming and idle compaction are both off, it stops before the credential lookup, the chat reread and the engine build.
+In that case it also deletes the capture when **Reuse Prompt Cache for Compaction Summaries** is off, because nothing else reads it.
+It leaves the capture in place while a turn runs or a compaction is in flight, because either may still read it.
+Otherwise the server computes the fingerprint of the credential Pi resolves now.
+The switches can change during that lookup, so the server tests them again after it, with the same result.
 Then each of these stops the policy for the session until the next turn settles:
 
-1. The chat has no live capture, or the capture is not the one the timer was set for.
+1. The capture is gone or is not the one the timer was set for.
 2. A turn is running, a compaction is in flight or the server drains.
 3. No window has the app open, counted as open `/api/events` subscriptions.
 4. The conversation no longer resolves, resolves to a model other than the captured one, or its connection does not allow background use.

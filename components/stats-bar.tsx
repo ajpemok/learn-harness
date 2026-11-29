@@ -177,7 +177,7 @@ export function StatsBar({
 							{cache && cache.coldTurns > 0 && cache.extraCost !== null && (
 								<div data-testid="stats-cold-extra-cost" className="flex justify-between gap-2">
 									<span>Extra cost</span>
-									<span className="tabular-nums text-card-foreground">{formatUsd(cache.extraCost)}{cache.apiRateEstimate ? " at API rates" : ""}</span>
+									<span className="tabular-nums text-card-foreground">~{formatUsd(cache.extraCost)}{cache.apiRateEstimate ? " at API rates" : ""}</span>
 								</div>
 							)}
 							{cache && cache.refreshes > 0 && (

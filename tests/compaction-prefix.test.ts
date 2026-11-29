@@ -463,12 +463,97 @@ describe("captureRequests", () => {
 
 	it("every dispatch deletes the expired entries of every chat", async () => {
 		const stored = () => (globalThis as { __lhLastRequest?: Map<string, unknown> }).__lhLastRequest!;
-		await captureOne("capture-sweep-old", good(), undefined, { ...MODEL, promptCache: { short: 0.001 } } as Model<Api>);
+		// Expiry timers that never fire, so only the sweep can delete the entry.
+		const idle = { setTimer: () => ({}), clearTimer: () => {} };
+		const { fn, streams } = handStream();
+		captureRequests("capture-sweep-old", fn, () => ({ retention: undefined, level: "high" }), undefined, idle)({ ...MODEL, promptCache: { short: 0.001 } } as Model<Api>, normalizeContext({ messages: [] }));
+		streams[0]!.end(good());
+		await tick();
 		await new Promise((resolve) => setTimeout(resolve, 5));
 		assert.ok(stored().has("capture-sweep-old"), "nothing has read it yet");
 		await captureOne("capture-sweep-new", good());
 		assert.equal(stored().has("capture-sweep-old"), false);
 		assert.ok(stored().has("capture-sweep-new"));
+	});
+
+	/** Expiry timers that run only when the test fires them, and a clock. */
+	function expiryClock(start: number) {
+		const timers: Array<{ run: () => void; at: number; cleared: boolean; fired: boolean }> = [];
+		const clock = { t: start };
+		const now = () => clock.t;
+		const expiry = {
+			setTimer: (run: () => void, delayMs: number) => {
+				const timer = { run, at: clock.t + delayMs, cleared: false, fired: false };
+				timers.push(timer);
+				return timer;
+			},
+			clearTimer: (timer: unknown) => { (timer as { cleared: boolean }).cleared = true; },
+		};
+		const live = () => timers.filter((timer) => !timer.cleared && !timer.fired);
+		/** Move the clock to `at` and run every live timer due by then. */
+		const advance = (at: number) => {
+			clock.t = at;
+			for (const timer of live().filter((candidate) => candidate.at <= at)) {
+				timer.fired = true;
+				timer.run();
+			}
+		};
+		return { clock, now, expiry, timers, live, advance };
+	}
+	const storedEntries = () => (globalThis as { __lhLastRequest?: Map<string, unknown> }).__lhLastRequest!;
+
+	it("an entry leaves the map when its cache expires, pending or published, with no later request", async () => {
+		const time = expiryClock(1_000);
+		const { fn, streams } = handStream();
+		const capture = captureRequests("capture-expiry-timer", fn, () => ({ retention: undefined, level: "high" }), time.now, time.expiry);
+		capture(MODEL, normalizeContext({ messages: [] }));
+		streams[0]!.end(good());
+		await tick();
+		assert.ok(lastRequestOf("capture-expiry-timer", time.clock.t), "published");
+		assert.equal(time.live().length, 1);
+		assert.equal(time.live()[0]!.at, 1_000 + SHORT_MS, "due at the expiry");
+		time.advance(1_000 + SHORT_MS);
+		assert.equal(storedEntries().has("capture-expiry-timer"), false, "removed without a read or a dispatch");
+
+		const pending = expiryClock(5_000);
+		captureRequests("capture-expiry-pending", handStream().fn, () => ({ retention: undefined, level: "high" }), pending.now, pending.expiry)(MODEL, normalizeContext({ messages: [] }));
+		assert.ok(storedEntries().has("capture-expiry-pending"), "the pending entry is stored");
+		pending.advance(5_000 + SHORT_MS);
+		assert.equal(storedEntries().has("capture-expiry-pending"), false, "a reply that never arrives leaves nothing behind");
+	});
+
+	it("a timer that fires early is set again; a refresh moves it; a newer request or a clear cancels it", async () => {
+		const time = expiryClock(0);
+		const { fn, streams } = handStream();
+		const capture = captureRequests("capture-expiry-moves", fn, () => ({ retention: undefined, level: "high" }), time.now, time.expiry);
+		capture(MODEL, normalizeContext({ messages: [] }));
+		streams[0]!.end(good());
+		await tick();
+		const first = time.live()[0]!;
+		// The timer runs while the capture's clock still reads before the expiry.
+		first.fired = true;
+		first.run();
+		assert.ok(storedEntries().has("capture-expiry-moves"), "early: kept");
+		assert.equal(time.live().length, 1, "and set again");
+		assert.equal(time.live()[0]!.at, SHORT_MS);
+
+		const { generation } = lastRequestOf("capture-expiry-moves", 0)!;
+		time.clock.t = 200_000;
+		assert.ok(refreshLastRequest("capture-expiry-moves", generation, 200_000));
+		assert.equal(time.live().length, 1, "the earlier timer is cleared");
+		assert.equal(time.live()[0]!.at, 200_000 + SHORT_MS, "the removal moves with the refresh");
+		time.advance(SHORT_MS);
+		assert.ok(lastRequestOf("capture-expiry-moves", SHORT_MS), "still alive at the old expiry");
+		time.advance(200_000 + SHORT_MS);
+		assert.equal(storedEntries().has("capture-expiry-moves"), false);
+
+		capture(MODEL, normalizeContext({ messages: [] }));
+		const replaced = time.live()[0]!;
+		capture(MODEL, normalizeContext({ messages: [] }));
+		assert.equal(replaced.cleared, true, "a newer request clears the replaced entry's timer");
+		assert.equal(time.live().length, 1);
+		clearLastRequest("capture-expiry-moves");
+		assert.equal(time.live().length, 0, "a clear cancels it");
 	});
 
 	it("deleting the session clears its capture", async () => {

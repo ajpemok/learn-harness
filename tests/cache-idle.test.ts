@@ -42,7 +42,7 @@ const { writeSettings } = await import("../src/store/settings.ts");
 const { awaitCompaction, compactionInFlight, ensureCompacted, kickCompaction, promptTokensOf } = await import("../src/server/compaction.ts");
 import type { CompactionDeps, PrefixSummaryRequest } from "../src/server/compaction.ts";
 const { captureRequests, clearLastRequest, lastRequestOf } = await import("../src/server/last-request.ts");
-import type { LastRequest } from "../src/server/last-request.ts";
+import type { ExpiryTimers, LastRequest } from "../src/server/last-request.ts";
 const { ABORTED_REFRESH_WAIT_MS, awaitCacheRefresh, cacheIdleHeld, cacheIdlePending, cancelAllCacheIdle, cancelCacheIdle, HELD_RETRY_MS, holdCacheIdle, REFRESH_DEADLINE_MS, scheduleCacheIdle } = await import("../src/server/cache-idle.ts");
 import type { CacheIdleHost, IdleClock } from "../src/server/cache-idle.ts";
 const { eventsResponse } = await import("../src/server/events-stream.ts");
@@ -131,7 +131,7 @@ function fakeClock(start: number) {
 /** A saved chat whose last request went through the real capture. The
  * captured request is the projection before the last assistant message, and
  * its reply is that message. */
-async function session(label: string, options: { retention?: CacheRetention; level?: ThinkingLevel | undefined; model?: Model<Api> } = {}) {
+async function session(label: string, options: { retention?: CacheRetention; level?: ThinkingLevel | undefined; model?: Model<Api>; now?: () => number; timers?: ExpiryTimers } = {}) {
 	const chat = chatStore.createChat(label);
 	const messages = [big("u1"), assistant("a1"), big("u2"), assistant("final reply", { usage: CACHED() })];
 	chatStore.saveMessages(chat.id, messages);
@@ -139,11 +139,11 @@ async function session(label: string, options: { retention?: CacheRetention; lev
 	const context = normalizeContext({ systemPrompt: "SYSTEM PROMPT", messages: projection.slice(0, -1) });
 	const stream = createAssistantMessageEventStream();
 	const level = "level" in options ? options.level : "high";
-	captureRequests(chat.id, () => stream, () => ({ retention: options.retention, level }))(options.model ?? MODEL, context, { sessionId: chat.id, maxTokens: 1_234 });
+	captureRequests(chat.id, () => stream, () => ({ retention: options.retention, level }), options.now, options.timers)(options.model ?? MODEL, context, { sessionId: chat.id, maxTokens: 1_234 });
 	stream.end(projection.at(-1) as AssistantMessage);
 	await stream.result();
 	await tick();
-	const entry = lastRequestOf(chat.id)!;
+	const entry = lastRequestOf(chat.id, options.now?.())!;
 	assert.ok(entry, "the capture published");
 	return { chatId: chat.id, entry };
 }
@@ -253,6 +253,18 @@ function stuckRefresh() {
 	return { streamFn, sent, end: (reply: AssistantMessage) => end(reply) };
 }
 
+/** Capture expiry timers the test runs by hand with `runLive`. */
+function handExpiry() {
+	const set: Array<{ run: () => void; cleared: boolean; ran: boolean }> = [];
+	const timers: ExpiryTimers = {
+		setTimer: (run) => { const timer = { run, cleared: false, ran: false }; set.push(timer); return timer; },
+		clearTimer: (timer) => { (timer as { cleared: boolean }).cleared = true; },
+	};
+	const live = () => set.filter((timer) => !timer.cleared && !timer.ran);
+	const runLive = () => { for (const timer of live()) { timer.ran = true; timer.run(); } };
+	return { timers, set, live, runLive };
+}
+
 /** A promise and the function that resolves it. */
 function gate() {
 	let open: () => void = () => {};
@@ -260,8 +272,9 @@ function gate() {
 	return { promise, open };
 }
 
-/** What a fixture provider's credential lookup awaits first, when set. */
-interface CredentialHook { lookup?: () => Promise<void> | void }
+/** What a fixture provider's credential lookup awaits first, when set, and
+ * the number of lookups when the fixture counts them. */
+interface CredentialHook { lookup?: () => Promise<void> | void; lookups?: number }
 
 /** Run `body` with a fixture Anthropic provider whose credential lookup
  * first awaits `hook.lookup` when one is set. Captures made inside `body`
@@ -398,6 +411,90 @@ describe("stop conditions", () => {
 		}
 	});
 
+	it("2. warming and idle compaction off: the check stops before the credential lookup, the chat read and the engine build", async (t) => {
+		for (const prefixSummary of [false, true]) {
+			const work: string[] = [];
+			const s = await scheduled(`stop switches off, prefix summary ${prefixSummary}`, {
+				settings: settingsWith({ enabled: false }, { idleCompaction: false, prefixSummary }),
+				host: {
+					conversationSpec: () => { work.push("conversation resolved"); return { provider: "anthropic", id: MODEL.id }; },
+					engineFor: () => { work.push("engine built"); throw new Error("not built"); },
+				},
+			});
+			const getAuth = t.mock.method(piModels(), "getAuth");
+			const getChat = t.mock.method(chatStore, "getChat");
+			try {
+				await assertStops(s, `prefix summary ${prefixSummary}`);
+			} finally {
+				getAuth.mock.restore();
+				getChat.mock.restore();
+			}
+			assert.equal(getAuth.mock.callCount(), 0, "no credential lookup");
+			assert.equal(getChat.mock.callCount(), 0, "no chat read");
+			assert.deepEqual(work, []);
+			if (prefixSummary) {
+				assert.ok(lastRequestOf(s.chatId, s.clock.t), "the cached-prefix summary may still read the capture");
+				clearLastRequest(s.chatId);
+			} else assert.equal(lastRequestOf(s.chatId, s.clock.t), undefined, "nothing reads the capture, so it is cleared");
+		}
+	});
+
+	it("2. the three switches off beside a running turn or a compaction in flight: the capture stays for them", async () => {
+		const off = settingsWith({ enabled: false }, { idleCompaction: false, prefixSummary: false });
+		const turn = await scheduled("stop switches off turn", { settings: off });
+		assert.ok(beginTurn(turn.chatId));
+		try {
+			await assertStops(turn, "turn");
+		} finally {
+			endTurn(turn.chatId);
+		}
+		assert.ok(lastRequestOf(turn.chatId, turn.clock.t), "the running turn's capture is left alone");
+		clearLastRequest(turn.chatId);
+
+		const busy = await scheduled("stop switches off compaction", { settings: off });
+		let finish: (value: { summary: string; usage: Usage }) => void = () => {};
+		const deps = hostFor(busy.chatId, busy.clock).host.compactionDeps(busy.chatId)!;
+		kickCompaction(() => ({ ...deps, thresholdTokens: 40_000, lastRequest: () => undefined, summarize: () => new Promise((resolve) => { finish = resolve; }) }), busy.chatId);
+		assert.ok(compactionInFlight(busy.chatId));
+		await assertStops(busy, "compaction");
+		assert.ok(lastRequestOf(busy.chatId, busy.clock.t), "a compaction in flight may still read the capture");
+		finish({ summary: "TEXT SUMMARY", usage: usage(1, 1) });
+		await awaitCompaction(busy.chatId);
+		clearLastRequest(busy.chatId);
+	});
+
+	it("2. the switches turned off during the credential lookup: the check stops before the chat read and the engine build", async (t) => {
+		await withCredentialHook(async (hook) => {
+			const work: string[] = [];
+			let current = settingsWith();
+			const s = await scheduled("stop switches off mid lookup", {
+				host: {
+					settings: () => current,
+					conversationSpec: () => { work.push("conversation resolved"); return { provider: "anthropic", id: MODEL.id }; },
+					engineFor: () => { work.push("engine built"); throw new Error("not built"); },
+				},
+			});
+			const lookup = gate();
+			hook.lookup = () => lookup.promise;
+			const getChat = t.mock.method(chatStore, "getChat");
+			try {
+				const firing = s.fire();
+				await tick();
+				current = settingsWith({ enabled: false }, { idleCompaction: false, prefixSummary: false });
+				lookup.open();
+				await firing;
+			} finally {
+				hook.lookup = undefined;
+				getChat.mock.restore();
+			}
+			assert.equal(getChat.mock.callCount(), 0, "no chat read");
+			assert.deepEqual(work, []);
+			assert.equal(s.refreshes.length, 0);
+			assert.equal(lastRequestOf(s.chatId, s.clock.t), undefined, "nothing reads the capture, so it is cleared");
+			assert.equal(cacheIdlePending(s.chatId), false);
+		});
+	});
+
 	it("4. the conversation no longer resolves, changed model, or may not run in the background", async () => {
 		const cases: Array<[string, Parameters<typeof hostFor>[2]]> = [
 			["no spec", { host: { conversationSpec: () => null } }],
@@ -447,6 +544,59 @@ describe("warming", () => {
 		assert.equal(refreshed.expiresAt, firedAt + 300_000);
 		assert.equal(s.live()[0]!.at, firedAt + 270_000);
 		cancelCacheIdle(s.chatId);
+	});
+
+	for (const [label, reply, extended] of [
+		["a hit", () => withUsage(fauxAssistantMessage(""), usage(3, 1, 500_000)), true],
+		["a miss", () => withUsage(fauxAssistantMessage(""), usage(10, 1, 0, 500_000)), false],
+	] as const) {
+		it(`a refresh still in flight at the capture's old expiry (${label}): the expiry timer leaves the capture to the refresh`, async (t) => {
+			const warn = t.mock.method(console, "warn", () => {});
+			const hand = handRefresh();
+			const time = fakeClock(1_000_000_000);
+			const expiry = handExpiry();
+			const s = await session(`warm late ${label}`, { now: () => time.clock.t, timers: expiry.timers });
+			const h = hostFor(s.chatId, time.clock, { engine: { streamFn: hand.streamFn } });
+			scheduleCacheIdle(s.chatId, h.host);
+			const firing = time.fire();
+			await tick();
+			assert.equal(hand.sent.length, 1, "the refresh is in flight, sent 270 s after the request");
+			const refreshSentAt = time.clock.t;
+			// The old expiry passes before the provider replies.
+			time.clock.t = s.entry.expiresAt + 5_000;
+			expiry.runLive();
+			assert.equal(lastRequestOf(s.chatId, time.clock.t), undefined, "an expired capture is not readable");
+			hand.end(reply());
+			await firing;
+			const refreshed = lastRequestOf(s.chatId, time.clock.t);
+			if (extended) {
+				assert.equal(refreshed?.expiresAt, refreshSentAt + 300_000, "the hit extends the capture from the refresh's send time");
+				assert.equal(expiry.live().length, 1, "and its expiry timer is set again");
+				assert.ok(time.live().some((timer) => timer.at === refreshSentAt + 270_000), "the next check is scheduled from the refresh");
+				assert.equal(warn.mock.callCount(), 0);
+			} else {
+				assert.equal(refreshed, undefined, "the miss clears the capture");
+				assert.equal(expiry.live().length, 0);
+				assert.equal(cacheIdlePending(s.chatId), false);
+				assert.equal(warn.mock.callCount(), 1);
+			}
+			await cancelCacheIdle(s.chatId);
+			clearLastRequest(s.chatId);
+		});
+	}
+
+	it("a draining server sets no expiry timer for a new capture", async () => {
+		const expiry = handExpiry();
+		const state = shutdownState();
+		const draining = state.draining;
+		state.draining = true;
+		try {
+			const s = await session("capture while draining", { timers: expiry.timers });
+			assert.equal(expiry.set.length, 0);
+			clearLastRequest(s.chatId);
+		} finally {
+			state.draining = draining;
+		}
 	});
 
 	it("warming ends with the window", async () => {
@@ -1052,7 +1202,7 @@ describe("cancelling", () => {
 		assert.equal(cacheIdlePending(s.chatId), false);
 	});
 
-	it("server shutdown clears every timer and aborts every refresh", () => {
+	it("server shutdown clears every timer, including the capture expiry timers, and aborts every refresh", () => {
 		const url = (file: string) => JSON.stringify(new URL(`../src/server/${file}`, import.meta.url).href);
 		const fixture = fs.mkdtempSync(path.join(directory, "shutdown-"));
 		try {
@@ -1079,8 +1229,10 @@ describe("cancelling", () => {
 					compactionDeps: () => null,
 					clock,
 				};
+				const expiryTimers = [];
+				const expiry = { setTimer: () => { const timer = { cleared: false }; expiryTimers.push(timer); return timer; }, clearTimer: (timer) => { timer.cleared = true; } };
 				for (const chatId of ['waiting', 'refreshing']) {
-					captureRequests(chatId, () => ({ result: () => Promise.resolve(reply) }), () => ({ retention: undefined, level: undefined }))(model, { messages: [] });
+					captureRequests(chatId, () => ({ result: () => Promise.resolve(reply) }), () => ({ retention: undefined, level: undefined }), undefined, expiry)(model, { messages: [] });
 					await new Promise((resolve) => setImmediate(resolve));
 					scheduleCacheIdle(chatId, host);
 				}
@@ -1088,8 +1240,10 @@ describe("cancelling", () => {
 				const firing = timers[1].check();
 				await new Promise((resolve) => setImmediate(resolve));
 				assert.equal(signals.length, 1, 'one refresh in flight');
+				assert.equal(expiryTimers.filter((timer) => !timer.cleared).length, 2, 'each capture has an expiry timer');
 				process.emit('SIGTERM');
 				assert.equal(timers[0].cleared, true);
+				assert.equal(expiryTimers.every((timer) => timer.cleared), true, 'shutdown clears the capture expiry timers');
 				assert.equal(signals[0].aborted, true);
 				await firing;
 				assert.equal(cacheIdlePending('waiting'), false);
@@ -1110,6 +1264,14 @@ describe("cancelling", () => {
 // ── the chat handler ────────────────────────────────────────────────────────
 
 describe("chat-handler wiring", () => {
+	type HandlerSettings = Parameters<typeof writeSettings>[0];
+	/** The stored settings of a handler test: the fixture model on the Strong
+	 *  slot, plus `extra`. */
+	const handlerSettings = (extra: Partial<HandlerSettings> = {}): HandlerSettings => ({ version: 1, graph: { enabled: false }, models: { strong: { model: { provider: "anthropic", id: MODEL.id } } }, ...extra });
+	/** Warming on, so the turn captures its requests and settle schedules the
+	 *  idle check. */
+	const WARMING_ON: Partial<HandlerSettings> = { cacheWarming: { enabled: true } };
+
 	it("a settled turn schedules the idle check and the next turn cancels it before any request", async () => {
 		// The capture keeps only the direct Anthropic route, so the fixture
 		// stands in for the built-in Anthropic provider until the test ends.
@@ -1122,7 +1284,7 @@ describe("chat-handler wiring", () => {
 		};
 		piModels().setProvider(createProvider({ id: "anthropic", models: [MODEL], auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } }, api: { stream, streamSimple: stream } }));
 		try {
-			writeSettings({ version: 1, graph: { enabled: false }, models: { strong: { model: { provider: "anthropic", id: MODEL.id } } } });
+			writeSettings(handlerSettings(WARMING_ON));
 			const turn = async (text: string) => {
 				faux.setResponses([fauxAssistantMessage([fauxText(`reply to ${text}`)])]);
 				const response = await handleChatInput(chat.id, { type: "text", text }, (options) => createTeacherAgent(undefined, options));
@@ -1146,19 +1308,20 @@ describe("chat-handler wiring", () => {
 	 * provider. `order` records each conversation request as "turn request",
 	 * or "turn request while held" when the idle manager is still held. The
 	 * provider's credential lookup first awaits `hook.lookup` when one is
-	 * set. */
-	async function handlerChat(label: string, run: (chat: { id: string }, turn: (text: string) => Promise<Response>, order: string[], hook: CredentialHook) => Promise<void>) {
+	 * set, and `hook.lookups` counts the lookups. The turns run under
+	 * `settings`. */
+	async function handlerChat(label: string, run: (chat: { id: string }, turn: (text: string) => Promise<Response>, order: string[], hook: CredentialHook) => Promise<void>, settings = handlerSettings(WARMING_ON)) {
 		const builtin = piModels().getProvider("anthropic")!;
 		const chat = chatStore.createChat(label);
 		const order: string[] = [];
-		const hook: CredentialHook = {};
+		const hook: CredentialHook = { lookups: 0 };
 		const stream: StreamFunction = (m, c, options) => {
 			order.push(cacheIdleHeld(chat.id) ? "turn request while held" : "turn request");
 			return faux.streamSimple(m, c, options);
 		};
-		piModels().setProvider(createProvider({ id: "anthropic", models: [MODEL], auth: { apiKey: { name: "fixture", resolve: async () => { await hook.lookup?.(); return { auth: {} }; } } }, api: { stream, streamSimple: stream } }));
+		piModels().setProvider(createProvider({ id: "anthropic", models: [MODEL], auth: { apiKey: { name: "fixture", resolve: async () => { hook.lookups!++; await hook.lookup?.(); return { auth: {} }; } } }, api: { stream, streamSimple: stream } }));
 		try {
-			writeSettings({ version: 1, graph: { enabled: false }, models: { strong: { model: { provider: "anthropic", id: MODEL.id } } } });
+			writeSettings(settings);
 			const turn = async (text: string) => {
 				faux.setResponses([fauxAssistantMessage([fauxText(`reply to ${text}`)])]);
 				const response = await handleChatInput(chat.id, { type: "text", text }, (options) => createTeacherAgent(undefined, options));
@@ -1172,6 +1335,39 @@ describe("chat-handler wiring", () => {
 			piModels().setProvider(builtin);
 		}
 	}
+
+	it("with the three cache switches off, a turn captures nothing, sets no idle timer and makes no extra credential lookup", async () => {
+		const stored = () => (globalThis as { __lhLastRequest?: Map<string, unknown> }).__lhLastRequest;
+		await handlerChat("handler switches off", async (chat, turn, order, hook) => {
+			assert.equal((await turn("first")).status, 200);
+			assert.deepEqual(order, ["turn request"]);
+			assert.equal(hook.lookups, 1, "only the request's own credential lookup");
+			assert.equal(stored()?.has(chat.id) ?? false, false, "no capture entry");
+			assert.equal(cacheIdlePending(chat.id), false, "settle set no idle timer");
+		}, handlerSettings());
+	});
+
+	it("a cache switch turned on takes effect from the next turn, and a turn with all three off clears the earlier capture", async () => {
+		const stored = () => (globalThis as { __lhLastRequest?: Map<string, unknown> }).__lhLastRequest;
+		await handlerChat("handler switches toggled", async (chat, turn, order, hook) => {
+			assert.equal((await turn("off")).status, 200);
+			assert.equal(stored()?.has(chat.id) ?? false, false);
+			for (const extra of [{ compaction: { prefixSummary: true } }, WARMING_ON, { compaction: { idleCompaction: true } }]) {
+				writeSettings(handlerSettings(extra));
+				order.length = 0;
+				hook.lookups = 0;
+				assert.equal((await turn(`on ${JSON.stringify(extra)}`)).status, 200);
+				assert.deepEqual(order, ["turn request"]);
+				assert.equal(hook.lookups, 2, "the request's lookup and the capture's");
+				assert.ok(lastRequestOf(chat.id), `${JSON.stringify(extra)}: the turn's request was captured`);
+				assert.ok(cacheIdlePending(chat.id), `${JSON.stringify(extra)}: settle scheduled the idle check`);
+				writeSettings(handlerSettings());
+				assert.equal((await turn("off again")).status, 200);
+				assert.equal(stored()?.has(chat.id) ?? false, false, "the earlier capture is cleared");
+				assert.equal(cacheIdlePending(chat.id), false);
+			}
+		}, handlerSettings());
+	});
 
 	it("a refresh still settling when a turn's input arrives: the turn's first request waits for it, and its usage keys to the old reply", async () => {
 		await handlerChat("handler refresh settling", async (chat, turn, order) => {
