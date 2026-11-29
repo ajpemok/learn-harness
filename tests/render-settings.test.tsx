@@ -24,7 +24,7 @@ import type { GraphSettings } from "../src/core/index.ts";
 import { SettingsDialogBody, SettingsDialogProvider } from "../components/settings/settings-dialog.tsx";
 import { KEYBOARD_ACTIONS } from "../src/core/index.ts";
 import { DictationLanguageSetting } from "../components/dictation-language.tsx";
-import { SettingsMenuTrigger } from "../components/settings/controls.tsx";
+import { SettingsMenuTrigger, SettingsRow } from "../components/settings/controls.tsx";
 import { SubscriptionConnections } from "../components/settings/subscription-connections.tsx";
 
 function renderToStaticMarkup(node: React.ReactNode) {
@@ -61,10 +61,10 @@ describe("SettingsDialog (the designed surface, SSR)", () => {
 			["graph", "Graph", "waypoints"],
 			["keyboard", "Keyboard", "keyboard"],
 			["general", "General", "settings"],
-			["core-plugins", "Core plugins", "plug"],
-			["plugins", "Community plugins", "puzzle"],
+			["core-plugins", "Core Plugins", "plug"],
+			["plugins", "Community Plugins", "puzzle"],
 		];
-		assert.ok(document.querySelector('[data-testid="settings-nav"]')!.classList.contains("w-48"), "approved 192px sidebar leaves room for the icon and Community plugins label");
+		assert.ok(document.querySelector('[data-testid="settings-nav"]')!.classList.contains("w-48"), "approved 192px sidebar leaves room for the icon and Community Plugins label");
 		assert.ok(document.querySelector('[data-testid="settings-dialog"]')!.classList.contains("w-[920px]"), "overall dialog width is unchanged");
 		const buttons = [...document.querySelectorAll('[data-testid="settings-nav"] button')];
 		assert.deepEqual(buttons.map(button => button.textContent), expected.map(([, label]) => label));
@@ -162,8 +162,8 @@ describe("AgentSection (thin SSR)", () => {
 			const toggle = tagOf(context, "toggle-include-reasoning-in-token-estimates-openai-responses-only-");
 			assert.ok(toggle.includes('role="switch"'));
 			assert.ok(toggle.includes(`aria-checked="${includeReasoning === true}"`));
-			assert.ok(toggle.includes('aria-label="Include reasoning in token estimates (OpenAI Responses only)"'));
-			assert.ok(context.includes(">Include reasoning in token estimates (OpenAI Responses only)</span>"));
+			assert.ok(toggle.includes('aria-label="Include Reasoning in Token Estimates (OpenAI Responses Only)"'));
+			assert.ok(context.includes(">Include Reasoning in Token Estimates (OpenAI Responses Only)</span>"));
 			assert.ok(context.includes("Off uses the original text-based estimate."));
 			assert.ok(context.indexOf('data-testid="compaction-row-threshold"') < context.indexOf('data-testid="compaction-row-reasoning"'),
 				"the opt-in sits below the threshold within Context");
@@ -254,7 +254,7 @@ describe("AgentSection (thin SSR)", () => {
 			<AgentSection agent={agent} models={undefined} graph={undefined} compaction={undefined} onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} />,
 		);
 		const html = render(undefined);
-		assert.ok(html.includes("Concurrent worker requests"));
+		assert.ok(html.includes("Concurrent Worker Requests"));
 		assert.ok(html.includes("Maximum simultaneous background-worker model requests. Direct conversations are not limited."));
 		const input = tagOf(html, "input-worker-request-concurrency");
 		for (const attribute of ['type="number"', 'min="1"', 'step="1"', 'placeholder="8"', 'value=""']) assert.ok(input.includes(attribute), attribute);
@@ -549,5 +549,21 @@ describe("KeyboardSection (thin SSR)", () => {
 		assert.ok(!html.includes("Model menu"), "model-menu rows removed");
 		assert.ok(!KEYBOARD_ACTIONS.some((a) => a.id as string === "model-menu-walk"));
 		assert.ok(!KEYBOARD_ACTIONS.some((a) => a.id as string === "model-menu-pick"));
+	});
+});
+
+describe("Settings text", () => {
+	it("a row hint wraps with balanced lines", () => {
+		const html = renderToStaticMarkup(<SettingsRow label="Label" hint="A hint long enough to wrap onto a second line.">x</SettingsRow>);
+		assert.match(html, /<span class="block text-balance text-xs text-muted-foreground\/70">A hint long enough/);
+	});
+
+	it("Agent row labels and buttons use Title Case", () => {
+		const html = renderToStaticMarkup(<AgentSection
+			agent={undefined} models={undefined} graph={undefined} compaction={undefined} cacheWarming={undefined}
+			onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} onCacheWarmingChange={() => true}
+		/>);
+		for (const text of [">Concurrent Worker Requests</span>", ">File Access</span>", ">Restrict to Listed Folders</span>", ">Add Folder</button>",
+			">Include Reasoning in Token Estimates (OpenAI Responses Only)</span>", ">Show Advanced Settings</button>", 'aria-label="Allowed Folder Path"']) assert.ok(html.includes(text), text);
 	});
 });

@@ -62,7 +62,7 @@ it("dedicated plugin settings pages cover schema/custom/empty/loading/error, dee
 		await act(async () => { root.render(shell(<SettingsDialogBody initialSection="plugin:schema" onClose={() => {}} />)); });
 		assert.ok(page()?.textContent?.includes("Feature enabled"), "deep link renders while core settings are pending");
 		const nav = document.querySelector('[data-testid="settings-nav"]')!;
-		assert.deepEqual([...nav.querySelectorAll("button")].map(button => button.textContent), ["Providers", "Agent", "Appearance", "Graph", "Keyboard", "General", "Core plugins", "Community plugins", "Plugin schema", "Plugin custom", "Plugin backend", "Plugin loading", "Plugin broken"]);
+		assert.deepEqual([...nav.querySelectorAll("button")].map(button => button.textContent), ["Providers", "Agent", "Appearance", "Graph", "Keyboard", "General", "Core Plugins", "Community Plugins", "Plugin schema", "Plugin custom", "Plugin backend", "Plugin loading", "Plugin broken"]);
 		assert.equal(nav.querySelectorAll("svg").length, 8, "only built-in navigation entries receive icons");
 		for (const button of nav.querySelectorAll("button")) {
 			if (button.getAttribute("data-testid")?.startsWith("settings-nav-plugin:")) {
@@ -74,7 +74,7 @@ it("dedicated plugin settings pages cover schema/custom/empty/loading/error, dee
 		await click('[data-testid="settings-nav-core-plugins"]');
 		const corePage = page()!.textContent!;
 		assert.ok(corePage.includes("Plugin schema"));
-		for (const absent of ["Plugin custom", "trusted local code", "Refresh plugins", "/fixtures/plugins", "1.0.0", "reserved Core plugin ID"]) assert.ok(!corePage.includes(absent), absent);
+		for (const absent of ["Plugin custom", "trusted local code", "Refresh Plugins", "/fixtures/plugins", "1.0.0", "reserved Core plugin ID"]) assert.ok(!corePage.includes(absent), absent);
 		await click('[data-testid="settings-nav-plugins"]');
 		assert.ok(page()!.textContent!.includes("Plugin custom")); assert.ok(!page()!.querySelector('[data-testid="plugin-schema"]'));
 		assert.ok(page()!.textContent!.includes("reserved Core plugin ID")); assert.ok(page()!.textContent!.includes("1.0.0"));

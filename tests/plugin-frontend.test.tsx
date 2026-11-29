@@ -629,7 +629,7 @@ describe("plugin frontend surface and native importer", () => {
 			assert.ok(ids.indexOf("plugin-install-help") < ids.indexOf("plugin-authoring-help"));
 			assert.ok(ids.indexOf("plugin-authoring-help") < ids.indexOf("plugin-directory"));
 			assert.ok(ids.indexOf("plugin-directory") < ids.indexOf("plugin-fixture"));
-			const refresh = document.querySelector<HTMLButtonElement>('[aria-label="Refresh plugins"]')!;
+			const refresh = document.querySelector<HTMLButtonElement>('[aria-label="Refresh Plugins"]')!;
 			assert.ok(document.querySelector('[data-testid="plugin-directory"]')?.contains(refresh));
 			assert.equal(refresh.textContent, "");
 			assert.equal(refresh.disabled, false);
@@ -656,7 +656,7 @@ describe("plugin frontend surface and native importer", () => {
 			assert.ok(document.body.textContent?.includes("Fixture custom settings"), "plugin settings work despite core fetch failure");
 			assert.equal(document.querySelector('[data-testid="settings-nav-plugin:fixture"]')?.getAttribute("aria-current"), "true");
 			assert.deepEqual(actions, []);
-			await click(button("Community plugins")); assert.equal(settingsCleanups, 1);
+			await click(button("Community Plugins")); assert.equal(settingsCleanups, 1);
 			await act(async () => { frames.get("record-changed")!(JSON.stringify({ chatId: "external" })); });
 			assert.deepEqual(events, [{ type: "record-changed", chatId: "external" }]);
 			await click(document.querySelector<HTMLButtonElement>('[role="switch"]')!);
@@ -707,12 +707,12 @@ describe("plugin frontend surface and native importer", () => {
 	});
 	it("Settings explains trusted local code, broad access, restart recovery and directory install/refresh", () => {
 		const html = renderToStaticMarkup(<PluginsSection />);
-		for (const copy of ["trusted local code", "broad file and network access", "not sandboxed", "restarting LearnHarness", "disabled by default", "Refresh plugins", "How to install a plugin", "Build a plugin", "Download authoring skill", "npm run build", "Prebuilt packages", "Preserve", "data/"]) assert.ok(html.includes(copy), copy);
+		for (const copy of ["trusted local code", "broad file and network access", "not sandboxed", "restarting LearnHarness", "disabled by default", "Refresh Plugins", "How to Install a Plugin", "Build a Plugin", "Download Authoring Skill", "npm run build", "Prebuilt packages", "Preserve", "data/"]) assert.ok(html.includes(copy), copy);
 		const document = parseHTML(html).document;
 		const help = document.querySelector('[data-testid="plugin-install-help"]')!;
 		assert.equal(help.hasAttribute("open"), false);
 		const trigger = help.querySelector("summary")!;
-		assert.equal(trigger.textContent, "How to install a plugin");
+		assert.equal(trigger.textContent, "How to Install a Plugin");
 		for (const style of ["list-none", "text-muted-foreground", "underline", "underline-offset-2", "hover:text-foreground", "[&::-webkit-details-marker]:hidden"]) assert.ok(trigger.classList.contains(style), style);
 		assert.equal(help.contains(document.querySelector('[data-testid="plugin-authoring-help"]')), false);
 		const download = document.querySelector('[data-testid="download-plugin-authoring"]')!;
@@ -721,13 +721,13 @@ describe("plugin frontend surface and native importer", () => {
 		assert.equal(download.hasAttribute("download"), true);
 		assert.equal(document.querySelector('[data-testid="plugin-authoring-help"]')?.querySelectorAll("p").length, 1);
 		assert.equal(document.querySelector('[data-testid="plugin-authoring-help"] p')?.textContent, "Download the authoring skill for your coding agent.");
-		const refresh = document.querySelector('[aria-label="Refresh plugins"]')!;
+		const refresh = document.querySelector('[aria-label="Refresh Plugins"]')!;
 		assert.equal(refresh.textContent, "");
 		assert.equal(refresh.hasAttribute("disabled"), true, "no provider means disabled");
 		assert.ok(refresh.querySelector('svg[aria-hidden="true"]'));
 		assert.ok(document.querySelector('[data-testid="plugin-directory"]')?.contains(refresh));
 		const core = renderToStaticMarkup(<PluginsSection origin="core" />);
-		for (const text of ["How to install a plugin", "Build a plugin", "Download authoring skill", "Refresh plugins"]) assert.equal(core.includes(text), false, text);
+		for (const text of ["How to Install a Plugin", "Build a Plugin", "Download Authoring Skill", "Refresh Plugins"]) assert.equal(core.includes(text), false, text);
 	});
 	it("native ESM wrapper is a public module, with no dynamic evaluation or bundled import escape hatch", async () => {
 		const script = await readFile(new URL("../public/plugin-loader.js", import.meta.url), "utf8");

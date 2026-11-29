@@ -39,7 +39,7 @@ for (const setup of [false, true]) {
 		assert.ok(element("custom-save"));
 	});
 }
-test("model controls use approved effort labels, right-align Save limits, and group help below", async () => {
+test("model controls use approved effort labels, right-align Save Limits, and group help below", async () => {
 	await mount();
 	const select = element("custom-pin-reasoning-fixture-model");
 	assert.equal(select.getAttribute("aria-label"), "fixture-model reasoning effort support");

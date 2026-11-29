@@ -79,7 +79,7 @@ it(`a ${label}-only key enables the engine menu and selecting ${label} saves the
 	const globals = globalThis as Record<string, unknown>;
 	const previous = new Map<string, PropertyDescriptor | undefined>();
 	const bodies: Record<string, unknown> = {
-		"/api/search": { available: true, engine: id, reason: `search engine: ${id} (auto)` },
+		"/api/search": { available: true, engine: id, reason: `Search engine: ${id} (auto)` },
 		"/api/keys": { keys: [{ id: envVar, present: true }] },
 		"/api/models": { models: [], slots: { strong: null, cheap: null, vision: null } },
 		"/api/settings/prompts": { prober: [], teacher: [], practice: [] },
