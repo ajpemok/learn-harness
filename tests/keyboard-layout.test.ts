@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { actionForBinding, eventBinding, KEYBOARD_ACTIONS } from "../src/core/keyboard.ts";
+import { actionForBinding, bindingForAction, defaultBinding, eventBinding, isBrowserRuntime, KEYBOARD_ACTIONS, keymapFor } from "../src/core/keyboard.ts";
 
 /**
  * Non-Latin keyboard layouts: with Ctrl/Cmd held, a Cyrillic (or Greek,
@@ -76,5 +76,63 @@ describe("eventBinding — non-Latin layouts", () => {
 		assert.equal(eventBinding(press({ key: "Dead", code: "KeyN", altKey: true })), "alt+dead");
 		assert.equal(eventBinding(press({ key: "ArrowLeft", code: "ArrowLeft", ctrlKey: true })), "mod+arrowleft");
 		assert.equal(eventBinding(press({ key: "?", code: "Slash", ctrlKey: true, shiftKey: true })), "mod+shift+?");
+	});
+});
+
+/** Runs `check` as an ordinary browser (a window without the desktop
+ *  `window.lh` bridge) or as the desktop app (with it). */
+function inRuntime(lh: object | undefined, check: () => void) {
+	const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+	Object.defineProperty(globalThis, "window", { configurable: true, value: { lh } });
+	try { check(); } finally {
+		if (saved) Object.defineProperty(globalThis, "window", saved);
+		else Reflect.deleteProperty(globalThis, "window");
+	}
+}
+
+describe("browser defaults for the chords browsers keep", () => {
+	it("a browser binds New Session to Mod+Shift+O and Toggle All Your Thinking to Alt+T", () => inRuntime(undefined, () => {
+		assert.equal(isBrowserRuntime(), true);
+		assert.equal(bindingForAction("new-session"), "mod+shift+o");
+		assert.equal(bindingForAction("toggle-user-thinking"), "alt+t");
+		assert.equal(actionForBinding("mod+shift+o"), "new-session");
+		assert.equal(actionForBinding("alt+t"), "toggle-user-thinking");
+		assert.equal(actionForBinding("mod+n"), undefined);
+		assert.equal(actionForBinding("mod+t"), undefined);
+	}));
+
+	it("macOS Option+T reports † on KeyT and still toggles your thinking", () => inRuntime(undefined, () => {
+		const binding = eventBinding(press({ key: "†", code: "KeyT", altKey: true }));
+		assert.equal(binding, "alt+t");
+		assert.equal(actionForBinding(binding), "toggle-user-thinking");
+	}));
+
+	it("a saved override wins over another action's default, whatever the registry order", () => inRuntime(undefined, () => {
+		// Model Selector sits before Toggle All Your Thinking in the registry
+		// and Find sits after New Session.
+		const map = keymapFor({ "open-model-picker": "alt+t", find: "mod+shift+o" });
+		assert.equal(map.get("alt+t"), "open-model-picker");
+		assert.equal(map.get("mod+shift+o"), "find");
+		assert.equal(map.get("mod+k"), undefined, "the overridden action leaves its default");
+		assert.ok(![...map.values()].includes("new-session"), "an action whose default another override took has no key");
+	}));
+
+	it("the desktop app keeps Mod+N and Mod+T", () => inRuntime({}, () => {
+		assert.equal(isBrowserRuntime(), false);
+		assert.equal(bindingForAction("new-session"), "mod+n");
+		assert.equal(bindingForAction("toggle-user-thinking"), "mod+t");
+		assert.equal(actionForBinding("mod+shift+o"), undefined);
+		assert.equal(actionForBinding("alt+t"), undefined);
+	}));
+
+	it("server rendering has no window and reads the desktop default", () => {
+		assert.equal(isBrowserRuntime(), false);
+		const def = KEYBOARD_ACTIONS.find(action => action.id === "new-session")!;
+		assert.equal(defaultBinding(def), "mod+n");
+	});
+
+	it("only the two blocked chords carry a browser default", () => {
+		const withBrowser = KEYBOARD_ACTIONS.filter(action => action.browserBinding).map(action => action.id);
+		assert.deepEqual(withBrowser, ["new-session", "toggle-user-thinking"]);
 	});
 });

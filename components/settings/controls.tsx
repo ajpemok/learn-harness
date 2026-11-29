@@ -71,10 +71,11 @@ export function SettingsRow({
 	dimmed?: boolean;
 }) {
 	return (
-		<div data-testid={testid} className={cn("flex items-center justify-between gap-4 py-1", dimmed && "opacity-40")}>
-			<span className="min-w-0">
+		// Below sm the control drops under its label when both do not fit.
+		<div data-testid={testid} className={cn("flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-1 sm:flex-nowrap", dimmed && "opacity-40")}>
+			<span className="min-w-0 flex-[1_1_9rem] sm:flex-initial">
 				<span className="block font-prose text-(length:--lh-prose-size)">{label}</span>
-				{hint && <span className="block text-xs text-muted-foreground/70">{hint}</span>}
+				{hint && <span className="block text-balance text-xs text-muted-foreground/70">{hint}</span>}
 			</span>
 			{children}
 		</div>

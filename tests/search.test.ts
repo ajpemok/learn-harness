@@ -19,7 +19,7 @@ describe("resolveSearchEngineFor (the auto-detect decision)", () => {
 		const out = resolveSearchEngineFor(undefined, {});
 		assert.ok(!out.available);
 		assert.equal(out.engine, null);
-		assert.match(out.reason, /no search engine configured/i);
+		assert.equal(out.reason, "No search engine configured. Set a Tavily, Brave, Exa, Firecrawl or Ollama search API key.");
 	});
 
 	it("a key alone is enough — no engine choice needed", () => {

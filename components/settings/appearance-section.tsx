@@ -158,8 +158,8 @@ const COLOR_LABELS: Record<ThemeColorKey, { label: string; note?: string }> = {
 	border: { label: "Border" },
 	italic: { label: "Italic" },
 	text: { label: "Text" },
-	code: { label: "Inline code" },
-	textMuted: { label: "Muted text" },
+	code: { label: "Inline Code" },
+	textMuted: { label: "Muted Text" },
 	error: { label: "Error" },
 	success: { label: "Success" },
 	warning: { label: "Warning" },
@@ -364,10 +364,10 @@ export function AppearanceSection({
 						onClick={() => onSectionChange(clearColorOverrides(appearance))}
 						className="h-6 shrink-0 rounded-sm px-2 font-ui text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
-						Reset all
+						Reset All
 					</button>
 				</div>
-				<div className="grid grid-cols-2 gap-x-10 gap-y-2">
+				<div className="grid grid-cols-1 gap-x-10 gap-y-2 sm:grid-cols-2">
 					{THEME_COLOR_KEYS.map((key) => (
 						<ColorOverrideRow
 							key={key}

@@ -13,16 +13,22 @@
  *
  * Plugin actions share this editor/store. Plugin assignments protect core
  * bindings, override competing plugin defaults, and refuse user collisions.
- * Existing core-to-core rebinding behavior is unchanged.
+ * A core rebind to the current key of another dispatchable core action or
+ * of an active plugin action is refused and the row stays armed. Saved
+ * overrides that already clash are left as they are.
  */
 
 import { useEffect, useRef, useState } from "react";
 import { useOptionalInteractionLayers } from "../interaction-layers";
 import { isInteractionScopeEligible } from "../plugin-input-focus";
 import {
+	EDITING_BINDINGS,
 	KEYBOARD_ACTIONS,
+	defaultBinding,
 	eventBinding,
 	formatBinding,
+	isBrowserRuntime,
+	keymapFor,
 	loadOverrides,
 	saveOverrides,
 	type KeyAction,
@@ -70,6 +76,10 @@ export function KeyboardSection() {
 		setOverrides(loadOverrides());
 	}, [nonce, revision]);
 
+	// The browser note renders after mount, so server and client markup agree.
+	const [browser, setBrowser] = useState(false);
+	useEffect(() => { setBrowser(isBrowserRuntime()); }, []);
+
 	// The capture listener — only while a rebind is armed.
 	useEffect(() => {
 		if (!rebinding) return;
@@ -89,11 +99,22 @@ export function KeyboardSection() {
 			if (e.key === "Control" || e.key === "Meta" || e.key === "Alt" || e.key === "Shift") return;
 			const binding = eventBinding(e);
 			if (!binding) return;
-			const next = nextOverrides(loadOverrides(), rebinding, binding);
+			const current = loadOverrides();
+			const next = nextOverrides(current, rebinding, binding);
 			if (rebinding.startsWith("plugin:")) {
 				if (!isPluginShortcutBinding(binding)) { setRebindError("Use a Mod/Alt chord or function key. Escape, Tab and Enter are reserved."); return; }
 				const row = resolvePluginShortcuts(candidates, next, coreShortcutBindings(next)).find(row => row.id === rebinding);
 				if (!row || row.status !== "active") { setRebindError(row?.reason ?? "This plugin action is no longer available."); return; }
+			} else {
+				// Copy, paste and the other editing chords stay with the page.
+				if (EDITING_BINDINGS.has(binding)) { setRebindError("Reserved for text editing."); return; }
+				// A core key another action already answers to stays unsaved.
+				// The owner is the action the dispatcher fires for that key, so
+				// the action's own current key is not a clash.
+				const coreOwner = keymapFor(current).get(binding);
+				const owner = (coreOwner && coreOwner !== rebinding ? KEYBOARD_ACTIONS.find(def => def.id === coreOwner)?.label : undefined)
+					?? resolvePluginShortcuts(candidates, current, coreShortcutBindings(current)).find(row => row.status === "active" && row.binding === binding)?.name;
+				if (owner) { setRebindError(`Already used by ${owner}.`); return; }
 			}
 			setRebindError(null);
 			saveOverrides(next);
@@ -118,6 +139,9 @@ export function KeyboardSection() {
 
 	return (
 		<>
+			{browser && <p data-testid="kbd-browser-note" className="text-xs text-muted-foreground">
+				Your browser keeps {formatBinding("mod+n")}, {formatBinding("mod+t")} and {formatBinding("mod+w")}. They never reach this page.
+			</p>}
 			{rebindError && rebinding && <p role="alert" className="text-xs text-destructive">{rebindError}</p>}
 			{SCOPES.map(({ scope, label }) => {
 				const actions = KEYBOARD_ACTIONS.filter((a) => a.scope === scope);
@@ -127,7 +151,7 @@ export function KeyboardSection() {
 						<p className="mb-1 text-xs tracking-widest text-muted-foreground/70">{label}</p>
 						<div className="flex flex-col gap-2">
 							{actions.map((def) => {
-								const effective = overrides[def.id] ?? def.binding;
+								const effective = overrides[def.id] ?? defaultBinding(def);
 								return (
 									<SettingsRow
 										key={def.id}

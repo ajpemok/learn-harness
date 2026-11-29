@@ -7,7 +7,7 @@ import { afterEach, describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import type { Root } from "react-dom/client";
 import { KeyboardSection } from "../components/settings/keyboard-section.tsx";
-import { actionForBinding, eventBinding, loadOverrides } from "../src/core/keyboard.ts";
+import { actionForBinding, eventBinding, formatBinding, loadOverrides } from "../src/core/keyboard.ts";
 
 const { window, document } = parseHTML("<html><body></body></html>");
 const storage = new Map<string, string>();
@@ -89,5 +89,119 @@ describe("keyboard rebind shares layout normalization with dispatch", () => {
 		await click(host, "kbd-rebind-find");
 		await press({ key: "л", code: "KeyK" });
 		assert.deepEqual(loadOverrides(), { find: "л" });
+	});
+});
+
+describe("browser defaults in Settings > Keyboard", () => {
+	it("a browser row shows the browser default, and a saved override still wins", async () => {
+		const host = await mount();
+		const row = () => host.querySelector(`[data-testid="kbd-row-toggle-user-thinking"] kbd`)!.textContent;
+		assert.equal(row(), formatBinding("alt+t"));
+		assert.equal(host.querySelector(`[data-testid="kbd-row-new-session"] kbd`)!.textContent, formatBinding("mod+shift+o"));
+		await click(host, "kbd-rebind-toggle-user-thinking");
+		await press({ key: "e", code: "KeyE", ctrlKey: true, shiftKey: true });
+		assert.deepEqual(loadOverrides(), { "toggle-user-thinking": "mod+shift+e" });
+		assert.equal(row(), formatBinding("mod+shift+e"));
+		assert.equal(actionForBinding("mod+shift+e"), "toggle-user-thinking");
+		assert.equal(actionForBinding("alt+t"), undefined);
+	});
+});
+
+describe("core rebinds refuse a key another action uses", () => {
+	const alert = (host: HTMLElement) => host.querySelector("[role=alert]")?.textContent ?? null;
+	const armed = (host: HTMLElement, id: string) => host.querySelector(`[data-testid="kbd-row-${id}"]`)!.textContent!.includes("Press keys…");
+
+	it("refuses another core action's default, names it and stays armed", async () => {
+		const host = await mount();
+		await click(host, "kbd-rebind-find");
+		const event = await press({ key: "k", code: "KeyK", ctrlKey: true });
+		assert.equal(event.defaultPrevented, true);
+		assert.equal(alert(host), "Already used by Model Selector.");
+		assert.deepEqual(loadOverrides(), {});
+		assert.ok(armed(host, "find"));
+		await press({ key: "u", code: "KeyU", ctrlKey: true });
+		assert.equal(alert(host), null);
+		assert.deepEqual(loadOverrides(), { find: "mod+u" });
+	});
+
+	it("refuses the editing chords and stays armed", async () => {
+		const host = await mount();
+		await click(host, "kbd-rebind-find");
+		for (const init of [
+			{ key: "c", code: "KeyC", ctrlKey: true },
+			{ key: "v", code: "KeyV", metaKey: true },
+			{ key: "x", code: "KeyX", ctrlKey: true },
+			{ key: "a", code: "KeyA", ctrlKey: true },
+			{ key: "z", code: "KeyZ", ctrlKey: true },
+			{ key: "Z", code: "KeyZ", metaKey: true, shiftKey: true },
+			{ key: "y", code: "KeyY", ctrlKey: true },
+		]) {
+			await press(init);
+			assert.equal(alert(host), "Reserved for text editing.", init.code);
+			assert.ok(armed(host, "find"));
+		}
+		assert.deepEqual(loadOverrides(), {});
+	});
+
+	it("names the action the dispatcher fires for the key: a saved override owns it, not the shadowed default", async () => {
+		storage.set("lh:keymap", JSON.stringify({ find: "mod+k" }));
+		const host = await mount();
+		// Find already answers to Mod+K, so recording it again on Find is not a clash.
+		await click(host, "kbd-rebind-find");
+		await press({ key: "k", code: "KeyK", ctrlKey: true });
+		assert.equal(alert(host), null);
+		assert.ok(!armed(host, "find"));
+		// Model Selector's default is the same key, and Find holds it.
+		await click(host, "kbd-rebind-open-model-picker");
+		await press({ key: "k", code: "KeyK", ctrlKey: true });
+		assert.equal(alert(host), "Already used by Find.");
+		assert.deepEqual(loadOverrides(), { find: "mod+k" });
+	});
+
+	it("checks the browser default and saved overrides, not only the desktop defaults", async () => {
+		storage.set("lh:keymap", JSON.stringify({ "open-model-picker": "mod+shift+y" }));
+		const host = await mount();
+		await click(host, "kbd-rebind-find");
+		await press({ key: "†", code: "KeyT", altKey: true });
+		assert.equal(alert(host), "Already used by Toggle All Your Thinking.");
+		await press({ key: "Y", code: "KeyY", ctrlKey: true, shiftKey: true });
+		assert.equal(alert(host), "Already used by Model Selector.");
+		await press({ key: "k", code: "KeyK", ctrlKey: true });
+		assert.equal(alert(host), null, "a freed default is available");
+		assert.deepEqual(loadOverrides(), { "open-model-picker": "mod+shift+y", find: "mod+k" });
+	});
+
+	it("pressing the action's own current key is not a clash", async () => {
+		const host = await mount();
+		await click(host, "kbd-rebind-find");
+		await press({ key: "f", code: "KeyF", metaKey: true });
+		assert.equal(alert(host), null);
+		assert.ok(!armed(host, "find"));
+		assert.deepEqual(loadOverrides(), { find: "mod+f" });
+	});
+
+	it("leaves saved overrides that already clash as they are", async () => {
+		storage.set("lh:keymap", JSON.stringify({ find: "mod+k" }));
+		const host = await mount();
+		assert.equal(alert(host), null);
+		assert.deepEqual(loadOverrides(), { find: "mod+k" });
+		assert.equal(host.querySelector(`[data-testid="kbd-row-find"] kbd`)!.textContent, formatBinding("mod+k"));
+	});
+});
+
+describe("the browser note in Settings > Keyboard", () => {
+	const note = (host: HTMLElement) => host.querySelector(`[data-testid="kbd-browser-note"]`)?.textContent ?? null;
+
+	it("a browser names the three chords it keeps, in this platform's format", async () => {
+		const host = await mount();
+		assert.equal(note(host), `Your browser keeps ${formatBinding("mod+n")}, ${formatBinding("mod+t")} and ${formatBinding("mod+w")}. They never reach this page.`);
+	});
+
+	it("the desktop app shows no note", async () => {
+		Object.assign(window, { lh: {} });
+		try {
+			const host = await mount();
+			assert.equal(note(host), null);
+		} finally { Reflect.deleteProperty(window, "lh"); }
 	});
 });

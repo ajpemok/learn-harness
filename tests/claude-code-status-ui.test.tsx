@@ -52,7 +52,7 @@ test("initial render is collapsed and off, with no setup prose or version probe 
 	const html = renderToStaticMarkup(<ClaudeCodeInstallationStatus />);
 	assert.match(html, /Claude Code/); assert.match(html, /aria-checked="false"/);
 	assert.equal((html.match(/<button/g) ?? []).length, 1);
-	assert(!html.includes("Check again")); assert(!html.includes("Authenticate")); assert(!html.includes("Setup ↗"));
+	assert(!html.includes("Check Again")); assert(!html.includes("Authenticate")); assert(!html.includes("Setup ↗"));
 });
 
 test("off by default; enabling persists before probing and reveals the version/action row below the toggle", async () => {
@@ -91,7 +91,7 @@ for (const [value, text] of [
 	[status("version-unchecked"), "Version could not be checked"],
 ] as const) test(`installation display: ${text}`, () => assert.equal(claudeCodeStatusLabel(value), text));
 
-test("enabled mount checks once; outlined Check again refreshes without probing authentication", async () => {
+test("enabled mount checks once; outlined Check Again refreshes without probing authentication", async () => {
 	let probes = 0;
 	const calls = fixture(async () => Response.json(++probes === 1 ? status("not-found") : status("meets-minimum", "2.1.310")));
 	await mount(); assert.equal(label(), "Not found");

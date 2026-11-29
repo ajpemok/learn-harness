@@ -104,7 +104,7 @@ The host owns view shells, titles, top-bar overflow and settings gear. Views mou
 feature bodies. Registering actions/views creates no implicit navigation: placements
 explicitly target sidebar, graph or selected session/plugin-view top bars. Async action
 busy/repeat/error handling is host-owned. Each enabled plugin has its own Settings page;
-package management is split between Settings → Core plugins and Community plugins.
+package management is split between Settings → Core Plugins and Community Plugins.
 Core management omits installation/trust preambles, directory, refresh and routine
 versions; community management retains them and shows reserved-ID conflicts.
 

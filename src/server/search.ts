@@ -257,20 +257,20 @@ export function resolveSearchEngineFor(
 			return {
 				available: false,
 				engine: null,
-				reason: `search engine is set to "${pinned}" but its API key is missing — set the ${SEARCH_ENGINES.find((e) => e.id === pinned)?.envVar} key`,
+				reason: `Search engine is set to "${pinned}" but its API key is missing. Set the ${SEARCH_ENGINES.find((e) => e.id === pinned)?.envVar} key.`,
 				key: null,
 			};
 		}
-		return { available: true, engine: pinned, reason: `search engine: ${pinned} (chosen)`, key: pinnedKey };
+		return { available: true, engine: pinned, reason: `Search engine: ${pinned} (chosen)`, key: pinnedKey };
 	}
 	for (const { id } of SEARCH_ENGINES) {
 		const key = keys[id] ?? null;
-		if (key) return { available: true, engine: id, reason: `search engine: ${id} (auto)`, key };
+		if (key) return { available: true, engine: id, reason: `Search engine: ${id} (auto)`, key };
 	}
 	return {
 		available: false,
 		engine: null,
-		reason: "no search engine configured — set a Tavily, Brave, Exa, Firecrawl, or Ollama search API key",
+		reason: "No search engine configured. Set a Tavily, Brave, Exa, Firecrawl or Ollama search API key.",
 		key: null,
 	};
 }

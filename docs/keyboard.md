@@ -15,19 +15,36 @@ in-app cheat sheet. See [Getting started](getting-started.md) for setup.
 | Toggle sessions sidebar | Mod+B |
 | Search sessions | Mod+Shift+F |
 | Graph view | Mod+G |
-| New session | Mod+N |
+| New session | Mod+N; Mod+Shift+O in a browser |
 | Rename current session | F2 |
-| Toggle all your thinking in the session | Mod+T |
+| Toggle all your thinking in the session | Mod+T; Alt+T in a browser |
 | Find in session / search graph or chains view | Mod+F |
 | Shortcut cheat sheet | ? |
 
+Browsers keep Ctrl/⌘+N, Ctrl/⌘+T and Ctrl/⌘+W and never pass them to a page.
+In an ordinary browser, New session therefore defaults to **Mod+Shift+O** and
+Toggle all your thinking to **Alt+T** (Option+T on macOS). The desktop app keeps
+**Mod+N** and **Mod+T**. A saved override in `lh:keymap` wins over either default,
+including when it puts another action on one of those keys. On macOS, Option+T
+then no longer types `†` in a text field; rebind the action to keep the character.
+AltGr on Windows types its character and fires no shortcut.
+
 Surface-specific actions require their surface to be mounted. Bare shortcuts
 such as **?** and **F2** do not fire while typing; modifier shortcuts still do.
+Every registered shortcut pressed with Ctrl, ⌘ or Alt claims the event, so the
+browser's own action for that chord does not also run. This holds when no
+mounted surface answers the action. Bare keys and Shift+Tab keep their own
+handling, and a chord with no registered action stays with the browser.
 
 **Settings → Keyboard** displays the registry and offers Rebind, per-action
 Reset, and Reset all controls. Overrides are stored on this device in
 localStorage (`lh:keymap`), not in the learning-data settings file. Contextual
 question keys are shown as **Fixed — part of this screen**, not rebindable.
+A rebind to the current key of another action, or of an active plugin action,
+is refused with **Already used by** and that action's label, and the row keeps
+listening for another key. Pressing the action's own current key is accepted.
+Overrides saved earlier that already clash are left as they are. In a browser,
+the section opens with a note naming the three chords the browser keeps.
 Tab and Esc also have dedicated handling outside ordinary registry dispatch.
 
 ## Keyboard layouts

@@ -312,12 +312,12 @@ test("cache retention is hidden by default, slot-specific, resettable, and prese
 		return <AgentSection agent={undefined} models={models} graph={undefined} compaction={undefined} cacheWarming={undefined} onCacheWarmingChange={() => true} onCompactionChange={() => true} onSectionChange={() => true} onModelsChange={(next) => { changes.push(next); setModels(next); }} />;
 	}
 	await render(<Settings />); await answer(1, catalog());
-	assert.equal(element("models-advanced").textContent, "Show advanced settings");
+	assert.equal(element("models-advanced").textContent, "Show Advanced Settings");
 	assert.equal(element("models-advanced").getAttribute("aria-expanded"), "false");
 	assert.equal(document.querySelector('[data-testid="slot-cache-strong"]'), null);
 	assert.equal(changes.length, 0, "mounting untouched controls writes nothing");
 	await click("models-advanced");
-	assert.equal(element("models-advanced").textContent, "Hide advanced settings");
+	assert.equal(element("models-advanced").textContent, "Hide Advanced Settings");
 	assert.equal(element("slot-cache-strong").textContent, "Cache: long▾");
 	assert.equal(element("slot-cache-cheap").textContent, "Cache: default▾");
 	assert.equal(element("slot-cache-vision").textContent, "Cache: not requested▾");

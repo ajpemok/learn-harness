@@ -119,6 +119,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
 		if (process.argv.length !== 3 || !process.argv[2].trim()) throw Error('Usage: node scripts/install-plugin-local.mjs "<plugins-directory>" (run after building)');
 		const result = installPluginLocal({ pluginsDirectory: process.argv[2] });
 		console.log(`[plugin-install] ${result.copied ? "Installed" : "Already built in place"}: ${result.directory}`);
-		console.log("Refresh Community plugins and enable new plugins. Restart LearnHarness to load changes to already-loaded code.");
+		console.log("Refresh Community Plugins and enable new plugins. Restart LearnHarness to load changes to already-loaded code.");
 	} catch (error) { console.error("[plugin-install]", error.message); process.exitCode = 1; }
 }

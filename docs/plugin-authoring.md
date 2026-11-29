@@ -36,7 +36,7 @@ explain the exact shapes. Neither requires importing private app runtime modules
 The primary source-development workflow is to **clone into the app's plugins directory
 and build there**. No LearnHarness repository clone is required.
 
-1. Open **Settings → Community plugins** and copy the plugins directory path.
+1. Open **Settings → Community Plugins** and copy the plugins directory path.
 2. Clone the plugin's repository into `<plugins-directory>/<plugin-id>`. The folder
    name must match `id` in its manifest, which may differ from the repository name.
 3. Follow the project's dependency setup, then run `npm run build` in that folder.
@@ -152,7 +152,7 @@ built packages in app `core-plugins/<id>/`, loaded directly without a user-data 
 copy. Their writable settings/records live in `<learning data>/core-plugin-data/<id>/`.
 Always use `ctx.directory` for code and `ctx.dataDirectory` for writable records; do not
 infer one from the other. Core plugins update with the app and are managed in
-**Settings → Core plugins**; all four start disabled, existing explicit choices survive
+**Settings → Core Plugins**; all four start disabled, existing explicit choices survive
 updates, and disabling never deletes data. Their IDs (`flashcards`, `coding-questions`,
 `drawing-pad`, `rich-code-blocks`) are reserved even if a core package is broken/missing.
 Conflicting community folders are skipped with a diagnostic and are not modified.
@@ -459,7 +459,7 @@ for lifetime, stacking, close and return-focus rules.
 ### Dedicated settings
 
 Every enabled plugin has a Settings page, including backend-only/no-settings plugins.
-Settings → Core plugins / Community plugins manages packages; `ctx.app.openSettings()` and the view gear open
+Settings → Core Plugins / Community Plugins manages packages; `ctx.app.openSettings()` and the view gear open
 this plugin's page. Without a registration it shows `No settings available`.
 
 `registerSettings({rows})` returns an update/dispose widget handle. Alternatively,
@@ -667,7 +667,7 @@ compact header is status icon + label, with status accessible/in a tooltip. Opti
 `content` is an HTMLElement or signal-scoped mount; terminal status is succeeded,
 failed, cancelled or interrupted. This does not redesign native Research/PDF cards.
 
-**Shared admission.** Settings → Agent → Models → Concurrent worker requests
+**Shared admission.** Settings → Agent → Models → Concurrent Worker Requests
 (`agent.workerRequestConcurrency`, default **8**) controls one process-global FIFO pool
 for background model request streams, not whole tasks. Positive safe integers only;
 invalid values reject, increases admit queued requests, decreases let active ones finish.

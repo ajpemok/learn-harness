@@ -154,3 +154,15 @@ test("session keyboard invocation captures a fresh immutable whole-view snapshot
 		assert.ok(Object.isFrozen(contexts[0]!.view.composer)); assert.equal(contexts[0]!.placement, "keyboard"); off();
 	} finally { await f.finish(); }
 });
+
+test("Settings refuses a core rebind to an active plugin action's key and keeps the row armed", async () => {
+	const f = await domFixture(true);
+	try {
+		const button = (id: string) => f.document.querySelector<HTMLElement>(`[data-testid='${id}']`)!;
+		await f.click(button("kbd-rebind-find"));
+		await f.key("d", { metaKey: true, shiftKey: true });
+		assert.equal(f.document.querySelector("[role=alert]")!.textContent, "Already used by Draw.");
+		assert.equal(loadOverrides().find, undefined);
+		assert.match(button("kbd-row-find").textContent!, /Press keys…/);
+	} finally { await f.finish(); }
+});

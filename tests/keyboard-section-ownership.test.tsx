@@ -109,13 +109,19 @@ it("a covered Settings recorder ignores child keys/Escape, and resumes recording
 	assert.equal(isArmed(), false); assert.equal(parentCloses, 0);
 });
 
-it("an active Settings recorder consumes Escape without dismissing Settings and still records Shift+Tab", async () => {
+it("an active Settings recorder consumes Escape without dismissing Settings and still receives Shift+Tab", async () => {
 	const f = fixture(); let closes = 0;
 	await f.render(<HostDialog open onClose={() => { closes++; return "blocked"; }}><h2>Settings</h2><KeyboardSection /></HostDialog>);
 	await arm(); const escape = await f.key("Escape");
 	assert.equal(escape.defaultPrevented, true); assert.equal(isArmed(), false); assert.equal(closes, 0);
 	assert.deepEqual(loadOverrides(), {});
-	await arm(); const tab = await f.key("Tab", true);
-	assert.equal(tab.defaultPrevented, true); assert.deepEqual(loadOverrides(), { find: "shift+tab" });
-	assert.equal(isArmed(), false); assert.equal(closes, 0);
+	// Shift+Tab belongs to Cycle Thinking Level, so Find refuses it and stays armed.
+	await arm(); const clash = await f.key("Tab", true);
+	assert.equal(clash.defaultPrevented, true); assert.deepEqual(loadOverrides(), {});
+	assert.equal(document.querySelector("[role=alert]")?.textContent, "Already used by Cycle Thinking Level.");
+	assert.equal(isArmed(), true); assert.equal(closes, 0);
+	await f.key("Escape");
+	await act(async () => byTest("kbd-rebind-cycle-thinking").click()); const tab = await f.key("Tab", true);
+	assert.equal(tab.defaultPrevented, true); assert.deepEqual(loadOverrides(), { "cycle-thinking": "shift+tab" });
+	assert.equal(byTest("kbd-row-cycle-thinking").textContent!.includes("Press keys…"), false); assert.equal(closes, 0);
 });
