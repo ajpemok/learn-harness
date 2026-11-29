@@ -52,10 +52,10 @@ Nonsecret settings are deltas in `<data root>/settings.json`; absent values reso
 | `LH_AUTH_FILE` | Keys/custom-endpoint binding; default repo-root `auth.json`, outside `data/`. |
 | Provider API-key variables | Optional, selected-provider dependent; UI names are in `src/core/auth-keys.ts`. |
 | `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `OLLAMA_API_KEY` | Optional search adapters. Without a Settings pin, the first keyed engine wins: Tavily → Brave → Exa → Firecrawl → Ollama. A pinned engine requires its own key; no silent fallback. Ollama search is hosted at ollama.com, not a local model server. Page fetching is independent; research can fetch known URLs without a search key. |
-| `DEEPGRAM_API_KEY` | Optional dictation token minting. |
-| `LH_STT_URL` | Optional base address of an OpenAI-compatible transcription server, for example `http://192.168.1.10:8000/v1`. When set, Local Server is the default dictation service. Settings can override it. |
+| `DEEPGRAM_API_KEY` | Optional dictation token minting. When the resolved dictation service is Local Server, `/api/stt/token` answers 204 with no body and mints nothing. |
+| `LH_STT_URL` | Optional base address of an OpenAI-compatible transcription server, for example `http://192.168.1.10:8000/v1`. When set, Local Server is the default dictation service. A value that is not an http or https address counts as unset. Settings can override it. Dictation checks the server with `GET <address>/models` when it starts. A failed upload keeps the recording for a retry. A recording with no audio above the meter floor is not sent. `docs/headless.md` has the details. |
 | `LH_STT_MODEL` | Model name sent to that server; default `whisper-1`. Settings can override it. |
-| `LH_STT_API_KEY` | Optional bearer key for that server, read on the server only. |
+| `LH_STT_API_KEY` | Optional bearer key, read on the server only and sent only to the `LH_STT_URL` address; a different Server Address in Settings receives no key. |
 | `CHROME_PATH` | Chrome/Chromium executable fallback for demo verification; Electron's browser helper is primary. No extra Chromium is downloaded. |
 | `LH_ALLOWED_HOSTS` | Browser-only mode: extra host names the API accepts besides `localhost` and IP addresses. Comma-separated, case-insensitive, port ignored, no wildcards. |
 
