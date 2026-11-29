@@ -100,7 +100,7 @@ test("cold cache and refresh rows sit below the hit rate, follow their visibilit
 		const labels = [...detail.querySelectorAll(".flex.justify-between > span:first-child")].map((el) => el.textContent);
 		assert.deepEqual(labels.slice(2, 6), ["Cache hit rate", "Cold cache turns", "Extra cost", "Cache refreshes"]);
 		assert.equal(row("stats-cold-turns"), "Cold cache turns3 of 12");
-		assert.equal(row("stats-cold-extra-cost"), "Extra cost$1.37");
+		assert.equal(row("stats-cold-extra-cost"), "Extra cost~$1.37", "the extra cost is marked as an estimate");
 		assert.equal(row("stats-cache-refreshes"), "Cache refreshes6 · $0.3100");
 		const items = [...detail.querySelectorAll("li")].map((el) => el.textContent);
 		assert.equal(items.length, 2, "the refresh entry is not listed");
@@ -109,7 +109,7 @@ test("cold cache and refresh rows sit below the hit rate, follow their visibilit
 		assert.equal(host.querySelector('[data-testid="stats-cost"]')?.textContent, "$2.00", "refresh spending is in the total");
 
 		await act(async () => render(pricing({ apiRateEstimate: true, refreshCost: null })));
-		assert.equal(row("stats-cold-extra-cost"), "Extra cost$1.37 at API rates");
+		assert.equal(row("stats-cold-extra-cost"), "Extra cost~$1.37 at API rates");
 		assert.equal(row("stats-cache-refreshes"), "Cache refreshes6");
 
 		await act(async () => render(pricing({ extraCost: null })));
