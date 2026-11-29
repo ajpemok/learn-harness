@@ -35,7 +35,7 @@ import { CLAUDE_CODE_PROVIDER } from "./contracts/claude-code.ts";
 import type { ModelRole } from "../../config.ts";
 import type { ChatSettings } from "./contracts/chat.ts";
 import { isSearchEngineId, type SearchEngineId } from "./search.ts";
-import { isDictationLanguage, type DictationLanguage } from "./dictation.ts";
+import { isDictationLanguage, isDictationService, type DictationLanguage, type DictationService } from "./dictation.ts";
 import { parseFileAccessSettings, type FileAccessSettings } from "./file-access.ts";
 import { COLOR_OVERRIDE_KEYS, isThemeId, type AppearanceColorOverrides } from "./themes.ts";
 
@@ -342,9 +342,14 @@ export interface GeneralSettings {
 	autoUpdate?: boolean;
 }
 
-/** One app-wide dictation preference, shared by every composer. */
+/** One app-wide dictation preference, shared by every composer. The
+ *  service, address and model override the LH_STT_* environment defaults. */
 export interface DictationSettings {
 	language?: DictationLanguage;
+	service?: DictationService;
+	/** Base address of an OpenAI-compatible transcription server, stored normalised. */
+	url?: string;
+	model?: string;
 }
 
 /** Agent settings — everything about the non-conversation machinery. */
@@ -565,7 +570,7 @@ export interface FactorySettings {
 	version: number;
 	agent: Required<Pick<AgentSettings, "workerRequestConcurrency">>;
 	general: Required<GeneralSettings>;
-	dictation: Required<DictationSettings>;
+	dictation: Required<Pick<DictationSettings, "language">>;
 	appearance: {
 		theme: string;
 		background: string | null;
@@ -938,6 +943,19 @@ function sanitizeCacheWarming(raw: Record<string, unknown>): CacheWarmingSetting
 	return out;
 }
 
+/** Each dictation field is kept or dropped on its own. */
+function sanitizeDictation(raw: unknown): DictationSettings {
+	const out: DictationSettings = {};
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return out;
+	const r = raw as Record<string, unknown>;
+	if (isDictationLanguage(r.language)) out.language = r.language;
+	if (isDictationService(r.service)) out.service = r.service;
+	const url = typeof r.url === "string" ? normalizeBaseUrl(r.url) : "";
+	if (url) out.url = url;
+	if (typeof r.model === "string" && r.model.trim()) out.model = r.model.trim();
+	return out;
+}
+
 /**
  * Coerce arbitrary JSON (disk file, network body) into a valid delta record:
  * known fields validated strictly (invalid ones drop/clamp per module doc),
@@ -953,13 +971,7 @@ export function sanitizeUserSettings(raw: unknown): UserSettings | null {
 	if (r.general !== null && typeof r.general === "object" && !Array.isArray(r.general)) {
 		out.general = sanitizeGeneral(r.general as Record<string, unknown>);
 	}
-	if (r.dictation !== undefined) {
-		const raw = r.dictation;
-		out.dictation = raw !== null && typeof raw === "object" && !Array.isArray(raw) &&
-			isDictationLanguage((raw as Record<string, unknown>).language)
-			? { language: (raw as DictationSettings).language }
-			: {};
-	}
+	if (r.dictation !== undefined) out.dictation = sanitizeDictation(r.dictation);
 	if (r.claudeCode !== undefined) {
 		const raw = r.claudeCode;
 		out.claudeCode = raw !== null && typeof raw === "object" && !Array.isArray(raw)

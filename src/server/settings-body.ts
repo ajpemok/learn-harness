@@ -29,10 +29,10 @@ import type {
 	ModelSlot,
 	RoleModelOverride,
 } from "../core/settings.ts";
-import { BACKGROUND_MODEL_ROLES, CACHE_RETENTIONS, CACHE_WARMING_WINDOW_MINUTES_MAX, CACHE_WARMING_WINDOW_MINUTES_MIN, COMPACTION_THRESHOLD_FLOOR, CUSTOM_MODEL_PIN_FLOOR, EXTRACTION_CHUNK_TOKENS_FLOOR, isTranscriptMaxWidth, MODEL_SLOTS, TRANSCRIPT_WIDTH_MAX_REM, TRANSCRIPT_WIDTH_MIN_REM } from "../core/settings.ts";
+import { BACKGROUND_MODEL_ROLES, CACHE_RETENTIONS, CACHE_WARMING_WINDOW_MINUTES_MAX, CACHE_WARMING_WINDOW_MINUTES_MIN, COMPACTION_THRESHOLD_FLOOR, CUSTOM_MODEL_PIN_FLOOR, EXTRACTION_CHUNK_TOKENS_FLOOR, isTranscriptMaxWidth, MODEL_SLOTS, normalizeBaseUrl, TRANSCRIPT_WIDTH_MAX_REM, TRANSCRIPT_WIDTH_MIN_REM } from "../core/settings.ts";
 import { WRITABLE_TOOL_KEYS } from "../core/pending.ts";
 import { isSearchEngineId, SEARCH_ENGINES } from "../core/search.ts";
-import { isDictationLanguage } from "../core/dictation.ts";
+import { isDictationLanguage, isDictationService } from "../core/dictation.ts";
 import { parseFileAccessSettings } from "../core/file-access.ts";
 
 /** Parsed-or-rejected — `ok: false` carries the 400's error message. */
@@ -513,13 +513,30 @@ export function parseCacheWarmingSettingsBody(body: unknown): SettingsBodyResult
 	return { ok: true, settings };
 }
 
-/** dictation: { language?: one of Nova-3's supported language codes } */
+/** dictation: { language?: one of Nova-3's supported language codes,
+ *  service?: deepgram | local, url?: an http or https base address, model?: a name } */
 export function parseDictationSettingsBody(body: unknown): SettingsBodyResult<DictationSettings> {
 	const raw = asRecord(body);
 	if (!raw) return { ok: false, error: "Invalid JSON body" };
-	if (raw.language === undefined) return { ok: true, settings: {} };
-	if (!isDictationLanguage(raw.language)) return { ok: false, error: "Unsupported dictation language" };
-	return { ok: true, settings: { language: raw.language } };
+	const settings: DictationSettings = {};
+	if (raw.language !== undefined) {
+		if (!isDictationLanguage(raw.language)) return { ok: false, error: "Unsupported dictation language" };
+		settings.language = raw.language;
+	}
+	if (raw.service !== undefined) {
+		if (!isDictationService(raw.service)) return { ok: false, error: "Unsupported dictation service" };
+		settings.service = raw.service;
+	}
+	if (raw.url !== undefined) {
+		const url = typeof raw.url === "string" ? normalizeBaseUrl(raw.url) : "";
+		if (!url) return { ok: false, error: "Server address must be an http or https URL" };
+		settings.url = url;
+	}
+	if (raw.model !== undefined) {
+		if (typeof raw.model !== "string" || !raw.model.trim()) return { ok: false, error: "Model must be a non-empty name" };
+		settings.model = raw.model.trim();
+	}
+	return { ok: true, settings };
 }
 
 /** The custom endpoint's per-model pins (PATCH /api/custom-provider): the

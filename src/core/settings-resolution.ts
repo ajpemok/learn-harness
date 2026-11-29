@@ -26,10 +26,12 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelRole } from "../../config.ts";
 import type { ChatSettings } from "./contracts/chat.ts";
 import type { SearchEngineId } from "./search.ts";
+import { DEFAULT_STT_MODEL, type DictationService } from "./dictation.ts";
 import {
 	BACKGROUND_MODEL_ROLES,
 	FACTORY_SETTINGS,
 	MODEL_SLOTS,
+	normalizeBaseUrl,
 	ROLE_SLOT,
 	type AgentSettings,
 	type BackgroundModelRole,
@@ -74,7 +76,7 @@ export type EffectiveAppearance = FactorySettings["appearance"];
 /** The concrete view: every knob resolved, no absent fields. */
 export interface EffectiveSettings {
 	general: Required<GeneralSettings>;
-	dictation: Required<DictationSettings>;
+	dictation: Required<Pick<DictationSettings, "language">>;
 	agent: {
 		workerRequestConcurrency: number;
 		models: Record<BackgroundModelRole, EffectiveModelSpec | undefined>;
@@ -179,6 +181,35 @@ export function resolveModelSpec(
 		provider: model.provider,
 		id: model.id,
 		thinkingLevel: override?.thinkingLevel ?? slot?.thinkingLevel,
+	};
+}
+
+/** The dictation service, address and model the environment sets. The
+ *  server reads them from LH_STT_URL and LH_STT_MODEL; LH_STT_API_KEY is
+ *  never part of them. An address that is not http or https counts as unset. */
+export interface DictationDefaults {
+	service: DictationService;
+	url: string;
+	model: string;
+}
+
+export function dictationEnvDefaults(env: Record<string, string | undefined>): DictationDefaults {
+	const url = normalizeBaseUrl(env.LH_STT_URL ?? "");
+	return { service: url ? "local" : "deepgram", url, model: env.LH_STT_MODEL?.trim() || DEFAULT_STT_MODEL };
+}
+
+export type EffectiveDictation = Required<Pick<DictationSettings, "language" | "service">> & { url: string; model: string };
+
+/** A filled-in Settings field wins; an empty one falls back to the environment. */
+export function resolveDictation(
+	section: DictationSettings | undefined,
+	defaults: DictationDefaults = dictationEnvDefaults({}),
+): EffectiveDictation {
+	return {
+		language: section?.language ?? FACTORY_SETTINGS.dictation.language,
+		service: section?.service ?? defaults.service,
+		url: section?.url ?? defaults.url,
+		model: section?.model ?? defaults.model,
 	};
 }
 

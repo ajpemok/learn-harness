@@ -88,3 +88,66 @@ export function deepgramListenUrl(language: DictationLanguage): string {
 		"&smart_format=true&punctuate=true&endpointing=300" +
 		`&language=${encodeURIComponent(language)}`;
 }
+
+/** The speech services dictation can use. Local Server is any
+ * OpenAI-compatible transcription server; the app knows only its address. */
+export const DICTATION_SERVICES = [
+	{ id: "deepgram", label: "Deepgram" },
+	{ id: "local", label: "Local Server" },
+] as const;
+
+export type DictationService = (typeof DICTATION_SERVICES)[number]["id"];
+
+export function isDictationService(value: unknown): value is DictationService {
+	return DICTATION_SERVICES.some(({ id }) => id === value);
+}
+
+/** The model name sent to a local server when neither Settings nor LH_STT_MODEL names one. */
+export const DEFAULT_STT_MODEL = "whisper-1";
+
+/** A local server takes the base language: `en-AU` is sent as `en`. Multilingual sends none, so the server detects it. */
+export function dictationBaseLanguage(language: DictationLanguage): string | undefined {
+	return language === "multi" ? undefined : language.split("-")[0];
+}
+
+/** The capture format: linear16, 16 kHz, mono. */
+export const DICTATION_SAMPLE_RATE = 16_000;
+
+/** A local recording stops by itself after 10 minutes, about 19.2 MB of audio. */
+export const LOCAL_DICTATION_MAX_SAMPLES = 10 * 60 * DICTATION_SAMPLE_RATE;
+
+export const DICTATION_TIME_LIMIT = "Dictation stopped at 10 minutes";
+export const DICTATION_NO_ADDRESS = "Dictation needs a server address";
+export const DICTATION_UNREACHABLE = "Dictation server is not reachable";
+export function dictationServerError(status: number): string {
+	return `Dictation server returned an error (${status})`;
+}
+
+/** Wraps captured 16-bit little-endian PCM frames as one mono WAV file. */
+export function pcmToWav(frames: readonly ArrayBufferView[], sampleRate = DICTATION_SAMPLE_RATE): Uint8Array<ArrayBuffer> {
+	const dataBytes = frames.reduce((total, frame) => total + frame.byteLength, 0);
+	const wav = new Uint8Array(44 + dataBytes);
+	const view = new DataView(wav.buffer);
+	const ascii = (offset: number, text: string) => {
+		for (let i = 0; i < text.length; i++) wav[offset + i] = text.charCodeAt(i);
+	};
+	ascii(0, "RIFF");
+	view.setUint32(4, 36 + dataBytes, true);
+	ascii(8, "WAVE");
+	ascii(12, "fmt ");
+	view.setUint32(16, 16, true); // fmt chunk size
+	view.setUint16(20, 1, true); // PCM
+	view.setUint16(22, 1, true); // mono
+	view.setUint32(24, sampleRate, true);
+	view.setUint32(28, sampleRate * 2, true); // byte rate
+	view.setUint16(32, 2, true); // block align
+	view.setUint16(34, 16, true); // bits per sample
+	ascii(36, "data");
+	view.setUint32(40, dataBytes, true);
+	let offset = 44;
+	for (const frame of frames) {
+		wav.set(new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength), offset);
+		offset += frame.byteLength;
+	}
+	return wav;
+}
