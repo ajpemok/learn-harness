@@ -140,17 +140,31 @@ export function defaultBinding(def: KeyActionDef): string {
 	return isBrowserRuntime() ? def.browserBinding ?? def.binding : def.binding;
 }
 
-/** The live key map: defaults with user overrides applied. */
-export function effectiveKeymap(): Map<string, KeyAction> {
-	const overrides = loadOverrides();
+/** The key map for a set of overrides: which action each binding fires.
+ *  Defaults go in first and overrides second, so a saved override wins over
+ *  another action's default for the same key. */
+export function keymapFor(overrides: KeymapOverrides): Map<string, KeyAction> {
 	const map = new Map<string, KeyAction>();
-	for (const def of KEYBOARD_ACTIONS) {
-		if (def.displayOnly) continue; // surface-owned, never dispatched
-		const binding = overrides[def.id] ?? defaultBinding(def);
+	const dispatched = KEYBOARD_ACTIONS.filter((def) => !def.displayOnly); // display-only keys are surface-owned
+	for (const def of dispatched) {
+		if (overrides[def.id] === undefined) map.set(defaultBinding(def), def.id);
+	}
+	for (const def of dispatched) {
+		const binding = overrides[def.id];
 		if (typeof binding === "string" && binding) map.set(binding, def.id);
 	}
 	return map;
 }
+
+/** The live key map: defaults with user overrides applied. */
+export function effectiveKeymap(): Map<string, KeyAction> {
+	return keymapFor(loadOverrides());
+}
+
+/** Chords a text field or the page needs for editing: copy, cut, paste,
+ *  select all, undo and redo. Settings does not record them for an action,
+ *  because a claimed chord no longer reaches the field. */
+export const EDITING_BINDINGS: ReadonlySet<string> = new Set(["mod+c", "mod+x", "mod+v", "mod+a", "mod+z", "mod+shift+z", "mod+y"]);
 
 /** Which action a normalized binding fires, if any (override-aware). */
 export function actionForBinding(binding: string): KeyAction | undefined {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { actionForBinding, bindingForAction, defaultBinding, eventBinding, isBrowserRuntime, KEYBOARD_ACTIONS } from "../src/core/keyboard.ts";
+import { actionForBinding, bindingForAction, defaultBinding, eventBinding, isBrowserRuntime, KEYBOARD_ACTIONS, keymapFor } from "../src/core/keyboard.ts";
 
 /**
  * Non-Latin keyboard layouts: with Ctrl/Cmd held, a Cyrillic (or Greek,
@@ -105,6 +105,16 @@ describe("browser defaults for the chords browsers keep", () => {
 		const binding = eventBinding(press({ key: "†", code: "KeyT", altKey: true }));
 		assert.equal(binding, "alt+t");
 		assert.equal(actionForBinding(binding), "toggle-user-thinking");
+	}));
+
+	it("a saved override wins over another action's default, whatever the registry order", () => inRuntime(undefined, () => {
+		// Model Selector sits before Toggle All Your Thinking in the registry
+		// and Find sits after New Session.
+		const map = keymapFor({ "open-model-picker": "alt+t", find: "mod+shift+o" });
+		assert.equal(map.get("alt+t"), "open-model-picker");
+		assert.equal(map.get("mod+shift+o"), "find");
+		assert.equal(map.get("mod+k"), undefined, "the overridden action leaves its default");
+		assert.ok(![...map.values()].includes("new-session"), "an action whose default another override took has no key");
 	}));
 
 	it("the desktop app keeps Mod+N and Mod+T", () => inRuntime({}, () => {

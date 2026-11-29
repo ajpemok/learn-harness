@@ -22,11 +22,13 @@ import { useEffect, useRef, useState } from "react";
 import { useOptionalInteractionLayers } from "../interaction-layers";
 import { isInteractionScopeEligible } from "../plugin-input-focus";
 import {
+	EDITING_BINDINGS,
 	KEYBOARD_ACTIONS,
 	defaultBinding,
 	eventBinding,
 	formatBinding,
 	isBrowserRuntime,
+	keymapFor,
 	loadOverrides,
 	saveOverrides,
 	type KeyAction,
@@ -104,9 +106,13 @@ export function KeyboardSection() {
 				const row = resolvePluginShortcuts(candidates, next, coreShortcutBindings(next)).find(row => row.id === rebinding);
 				if (!row || row.status !== "active") { setRebindError(row?.reason ?? "This plugin action is no longer available."); return; }
 			} else {
+				// Copy, paste and the other editing chords stay with the page.
+				if (EDITING_BINDINGS.has(binding)) { setRebindError("Reserved for text editing."); return; }
 				// A core key another action already answers to stays unsaved.
-				// The action's own current key is not a clash.
-				const owner = KEYBOARD_ACTIONS.find(def => !def.displayOnly && def.id !== rebinding && (current[def.id] ?? defaultBinding(def)) === binding)?.label
+				// The owner is the action the dispatcher fires for that key, so
+				// the action's own current key is not a clash.
+				const coreOwner = keymapFor(current).get(binding);
+				const owner = (coreOwner && coreOwner !== rebinding ? KEYBOARD_ACTIONS.find(def => def.id === coreOwner)?.label : undefined)
 					?? resolvePluginShortcuts(candidates, current, coreShortcutBindings(current)).find(row => row.status === "active" && row.binding === binding)?.name;
 				if (owner) { setRebindError(`Already used by ${owner}.`); return; }
 			}

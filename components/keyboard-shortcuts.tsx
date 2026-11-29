@@ -111,6 +111,9 @@ export function KeyboardShortcuts() {
 
 			// ── Registry dispatch. Leaf editors/rebinding keep their claims.
 			if (e.defaultPrevented) return;
+			// AltGr reports Ctrl+Alt on Windows while it types a character
+			// (AltGr+E is € on a German layout). That keystroke is typing.
+			if (e.key.length === 1 && e.getModifierState?.("AltGraph")) return;
 			const action = actionForBinding(eventBinding(e));
 			if (!action) { dispatchPluginActionShortcut(e, manager, controller); return; }
 

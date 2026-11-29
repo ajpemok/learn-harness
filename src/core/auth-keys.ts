@@ -151,7 +151,7 @@ export const AUTH_PROVIDER_KEYS: readonly AuthProviderInfo[] = [
 export const CUSTOM_PROVIDER = {
 	id: "custom",
 	envVar: "CUSTOM_OPENAI_API_KEY",
-	label: "Custom endpoint",
+	label: "Custom Endpoint",
 } as const;
 
 /** Every distinct env var a model-provider key rides in (the write side's

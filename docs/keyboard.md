@@ -24,7 +24,10 @@ in-app cheat sheet. See [Getting started](getting-started.md) for setup.
 Browsers keep Ctrl/⌘+N, Ctrl/⌘+T and Ctrl/⌘+W and never pass them to a page.
 In an ordinary browser, New session therefore defaults to **Mod+Shift+O** and
 Toggle all your thinking to **Alt+T** (Option+T on macOS). The desktop app keeps
-**Mod+N** and **Mod+T**. A saved override in `lh:keymap` wins over either default.
+**Mod+N** and **Mod+T**. A saved override in `lh:keymap` wins over either default,
+including when it puts another action on one of those keys. On macOS, Option+T
+then no longer types `†` in a text field; rebind the action to keep the character.
+AltGr on Windows types its character and fires no shortcut.
 
 Surface-specific actions require their surface to be mounted. Bare shortcuts
 such as **?** and **F2** do not fire while typing; modifier shortcuts still do.

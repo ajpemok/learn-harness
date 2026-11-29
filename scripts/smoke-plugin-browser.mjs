@@ -27,7 +27,7 @@ const TOGGLE = `${ROW} [role="switch"][aria-label="Enable Runtime proof"]`;
 const SIDEBAR_LINK = '[data-plugin-action="native-smoke/open-sidebar"]';
 const MOUNT = 'main div[aria-label="Runtime proof"]';
 const WORKER_ROW = '[data-testid="activity-blob-plugin-worker"]';
-const CONCURRENCY_INPUT = 'input[type="number"][aria-label="Concurrent worker requests"]';
+const CONCURRENCY_INPUT = 'input[type="number"][aria-label="Concurrent Worker Requests"]';
 const KNOWLEDGE_OVERLAY = '[data-testid="chain-table-overlay"]';
 const KNOWLEDGE_CHIP = `${MOUNT} [data-testid="practice-props-chip"]`;
 const PICKER_DIALOG = '[role="dialog"][aria-label="Picker dialog proof"] [data-plugin-ui-dialog]';

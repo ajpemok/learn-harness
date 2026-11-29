@@ -119,9 +119,43 @@ describe("core rebinds refuse a key another action uses", () => {
 		assert.equal(alert(host), "Already used by Model Selector.");
 		assert.deepEqual(loadOverrides(), {});
 		assert.ok(armed(host, "find"));
-		await press({ key: "y", code: "KeyY", ctrlKey: true });
+		await press({ key: "u", code: "KeyU", ctrlKey: true });
 		assert.equal(alert(host), null);
-		assert.deepEqual(loadOverrides(), { find: "mod+y" });
+		assert.deepEqual(loadOverrides(), { find: "mod+u" });
+	});
+
+	it("refuses the editing chords and stays armed", async () => {
+		const host = await mount();
+		await click(host, "kbd-rebind-find");
+		for (const init of [
+			{ key: "c", code: "KeyC", ctrlKey: true },
+			{ key: "v", code: "KeyV", metaKey: true },
+			{ key: "x", code: "KeyX", ctrlKey: true },
+			{ key: "a", code: "KeyA", ctrlKey: true },
+			{ key: "z", code: "KeyZ", ctrlKey: true },
+			{ key: "Z", code: "KeyZ", metaKey: true, shiftKey: true },
+			{ key: "y", code: "KeyY", ctrlKey: true },
+		]) {
+			await press(init);
+			assert.equal(alert(host), "Reserved for text editing.", init.code);
+			assert.ok(armed(host, "find"));
+		}
+		assert.deepEqual(loadOverrides(), {});
+	});
+
+	it("names the action the dispatcher fires for the key: a saved override owns it, not the shadowed default", async () => {
+		storage.set("lh:keymap", JSON.stringify({ find: "mod+k" }));
+		const host = await mount();
+		// Find already answers to Mod+K, so recording it again on Find is not a clash.
+		await click(host, "kbd-rebind-find");
+		await press({ key: "k", code: "KeyK", ctrlKey: true });
+		assert.equal(alert(host), null);
+		assert.ok(!armed(host, "find"));
+		// Model Selector's default is the same key, and Find holds it.
+		await click(host, "kbd-rebind-open-model-picker");
+		await press({ key: "k", code: "KeyK", ctrlKey: true });
+		assert.equal(alert(host), "Already used by Find.");
+		assert.deepEqual(loadOverrides(), { find: "mod+k" });
 	});
 
 	it("checks the browser default and saved overrides, not only the desktop defaults", async () => {

@@ -354,7 +354,7 @@ On one-hour retention, the first check falls at 54 minutes, past the window, so 
 ### Optional reasoning-aware estimates (OpenAI Responses only)
 
 Under **Settings → Agent → Context**, immediately below the compaction threshold,
-**Include reasoning in token estimates (OpenAI Responses only)** enables a
+**Include Reasoning in Token Estimates (OpenAI Responses Only)** enables a
 reasoning-aware extension to the native heuristic. It defaults **off**, including
 for existing settings without `compaction.includeReasoning`. Changes apply to
 future compaction checks, not a compaction already in progress, and do not recut

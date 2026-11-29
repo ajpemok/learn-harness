@@ -242,6 +242,17 @@ it("every resolved Ctrl, Meta or Alt chord claims the event, even when no surfac
 	try {
 		assert.equal((await f.key(get("modal"), "d", { code: "KeyD", ctrlKey: true })).defaultPrevented, true);
 	} finally { remove(); }
+	// An Alt chord claims too: macOS Option+T reports † on KeyT.
+	assert.equal((await f.key(document.body, "†", { code: "KeyT", altKey: true })).defaultPrevented, true);
+	// AltGr reports Ctrl+Alt while it types a character: that is typing, not
+	// a shortcut, even when a saved binding matches the chord.
+	const saved = JSON.stringify({ find: "mod+alt+e" });
+	Object.assign(window, { localStorage: { getItem: (name: string) => (name === "lh:keymap" ? saved : null) } });
+	try {
+		const altGraph = (state: string) => state === "AltGraph";
+		assert.equal((await f.key(document.body, "€", { code: "KeyE", ctrlKey: true, altKey: true, getModifierState: altGraph })).defaultPrevented, false);
+		assert.equal((await f.key(document.body, "e", { code: "KeyE", ctrlKey: true, altKey: true, getModifierState: () => false })).defaultPrevented, true);
+	} finally { Reflect.deleteProperty(window, "localStorage"); }
 	// A chord the registry does not resolve stays with the browser.
 	assert.equal((await f.key(document.body, "e", { code: "KeyE", ctrlKey: true })).defaultPrevented, false);
 	// Bare keys keep their current handling.
