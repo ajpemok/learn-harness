@@ -12,6 +12,8 @@ afterEach(async () => { await dispose?.(); dispose = undefined; });
 async function fixture(recording: boolean, mode: "popover" | "panel" = "popover", options: {
 	/** Replaces the successful finish, for a dictation that fails. */
 	finish?: () => Promise<void>;
+	error?: string;
+	notice?: string;
 } = {}) {
 	const dom = parseHTML("<html><body><div id='root'></div></body></html>");
 	// Linkedom has no native oninput property; advertise modern input
@@ -36,7 +38,7 @@ async function fixture(recording: boolean, mode: "popover" | "panel" = "popover"
 		const [active, setActive] = useState(recording);
 		return <SideThreadBody state={state} draft={draft} readDraft={() => saved}
 			onDraftChange={(text) => { saved = text; }}
-			dictation={{ active, phase: active ? "recording" : "idle", blocked: false, error: null, levelRef,
+			dictation={{ active, phase: active ? "recording" : "idle", blocked: false, error: options.error ?? null, notice: options.notice ?? null, levelRef,
 				toggle: () => { toggles++; }, finish: options.finish ?? (async () => {
 					finishes++; saved = "Dictated clarification"; setDraft(saved); setActive(false);
 				}) }}
@@ -119,4 +121,14 @@ test("a side Send whose dictation fails sends nothing and leaves no unhandled re
 	} finally {
 		process.off("unhandledRejection", onUnhandled);
 	}
+});
+
+test("the side control shows its run's note and its failure", async () => {
+	await fixture(false, "popover", { notice: "Dictation stopped at 10 minutes" });
+	assert.equal(document.querySelector('[role="status"]')?.textContent, "Dictation stopped at 10 minutes");
+	assert.equal(document.querySelector('[data-testid="side-dictation-toggle"]')!.getAttribute("title"), "Dictation stopped at 10 minutes");
+	await dispose?.(); dispose = undefined;
+	await fixture(false, "popover", { error: "Dictation server is not reachable", notice: "Dictation stopped at 10 minutes" });
+	assert.equal(document.querySelector('[role="alert"]')?.textContent, "Dictation server is not reachable");
+	assert.equal(document.querySelector('[role="status"]'), null, "the failure replaces the note");
 });

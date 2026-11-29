@@ -34,7 +34,7 @@ export function sideThreadPlaceholder(state: SideThreadState): string {
 	return state.pendingPassage ? "Ask about this passage…" : state.messages.length ? "Ask a follow-up…" : "Ask a side question…";
 }
 export interface SideThreadHandlers {
-	dictation?: { phase: DictationPhase; active: boolean; blocked: boolean; error: string | null; levelRef?: { current: number }; toggle: () => void; finish: () => Promise<void> };
+	dictation?: { phase: DictationPhase; active: boolean; blocked: boolean; error: string | null; notice: string | null; levelRef?: { current: number }; toggle: () => void; finish: () => Promise<void> };
 	readDraft?: () => string;
 	draft?: string;
 	onDraftChange?: (text: string) => void;
@@ -151,7 +151,8 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 					Go to current step <ArrowRight aria-hidden="true" className="size-3.5" />
 				</button>}
 				{state.pendingPassage && <Passage text={state.pendingPassage.text} chatId={chatId} sourceMessageId={state.pendingPassage.sourceMessageId} selector={state.pendingPassage.selector} />}
-				{dictation?.error && <p role="alert" className="font-ui text-xs text-destructive">{dictation.error}</p>}
+				{dictation?.error ? <p role="alert" className="font-ui text-xs text-destructive">{dictation.error}</p>
+					: dictation?.notice && <p role="status" className="font-ui text-xs text-muted-foreground">{dictation.notice}</p>}
 				<div className="flex items-end gap-1.5">
 					<div data-testid="side-composer-surface" className="relative min-w-0 flex-1 rounded-[10px] border bg-card focus-within:border-primary/50">
 					<Textarea ref={inputRef} aria-label="Side question" data-testid="side-thread-input" className="min-h-9 resize-none border-0 bg-transparent pr-14 font-prose text-sm shadow-none focus-visible:ring-0 dark:bg-transparent" rows={1}
@@ -165,7 +166,7 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 						{dictation.phase === "recording" && <SideInputMeter levelRef={dictation.levelRef} />}
 						<button type="button" data-testid="side-dictation-toggle"
 						aria-label={dictation.active ? "Stop side dictation" : "Start side dictation"} aria-pressed={dictation.active}
-						title={dictation.error ?? (dictation.active ? "Stop side dictation" : "Dictate side question")}
+						title={dictation.error ?? (dictation.active ? "Stop side dictation" : dictation.notice ?? "Dictate side question")}
 						disabled={dictation.blocked || dictation.phase === "stopping"} onClick={dictation.toggle}
 						className={`flex size-7 items-center justify-center rounded-md transition-colors disabled:opacity-40 ${dictation.active ? "bg-error/15 text-error" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>
 						<Mic aria-hidden="true" className="size-3.5" />
