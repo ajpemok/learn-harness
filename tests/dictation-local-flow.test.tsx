@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
 import {
-	DictationBar, dictationHint, useDictation, useDictationTarget, WORKLET_FLUSH_TIMEOUT_MS, type Dictation,
+	DictationBar, finishDictation, useDictation, useDictationTarget, WORKLET_FLUSH_TIMEOUT_MS, type Dictation,
 } from "../components/dictation.tsx";
 import { notifySettingsSaved } from "../components/settings-signal.ts";
 import { useDictationLanguage } from "../components/dictation-preference.ts";
-import { isDictationActive } from "../components/dictation-state.ts";
+import { isDictationActive, useDictationActive } from "../components/dictation-state.ts";
 import {
 	DICTATION_NO_ADDRESS,
 	DICTATION_TIME_LIMIT,
@@ -93,7 +93,9 @@ const globals = globalThis as Record<string, unknown>;
 let restore: (() => void) | undefined;
 let dispose: (() => Promise<void>) | undefined;
 
-async function fixture(dictation: UserSettings["dictation"], defaults?: DictationDefaults, options: { settingsRead?: Promise<void> } = {}) {
+async function fixture(dictation: UserSettings["dictation"], defaults?: DictationDefaults, options: {
+	settingsRead?: Promise<void>;
+} = {}) {
 	const dom = parseHTML("<html><body><div id='root'></div></body></html>");
 	const state = {
 		record: { version: 1, dictation } as UserSettings,
@@ -170,11 +172,14 @@ async function fixture(dictation: UserSettings["dictation"], defaults?: Dictatio
 	const { createRoot } = await import("react-dom/client");
 	let latest!: Dictation;
 	let setting!: ReturnType<typeof useDictationLanguage>;
+	let locked = false;
 	function Harness() {
 		const claimed = state.claimed;
 		useDictationTarget(React.useCallback((text: string) => claimed?.(text), [claimed]), !!claimed);
 		latest = useDictation({ append: (text) => state.appends.push(text) });
 		setting = useDictationLanguage();
+		// What the Language picker reads to lock itself.
+		locked = useDictationActive();
 		return <DictationBar dictation={latest} />;
 	}
 	const root = createRoot(document.getElementById("root")!);
@@ -195,6 +200,7 @@ async function fixture(dictation: UserSettings["dictation"], defaults?: Dictatio
 		render,
 		get dictation() { return latest; },
 		get setting() { return setting; },
+		get locked() { return locked; },
 		button: () => document.querySelector<HTMLButtonElement>('[data-testid="dictation-toggle"]')!,
 		unmount: async () => { await dispose!(); dispose = undefined; },
 	};
@@ -285,7 +291,6 @@ test("Esc while transcribing aborts the request, inserts nothing and stops a wai
 	assert.deepEqual(f.state.appends, []);
 	assert.equal(f.dictation.phase, "idle");
 	assert.equal(f.dictation.error, null);
-	assert.equal(f.dictation.kept, false);
 });
 
 test("silent PCM is not uploaded, inserts nothing and shows no error; a quiet voice above the floor is sent", async () => {
@@ -306,71 +311,38 @@ test("silent PCM is not uploaded, inserts nothing and shows no error; a quiet vo
 	assert.equal(samplesOf(f.state.transcribes[0]!).length, 2 * FRAME, "the silent frame is part of the recording");
 });
 
-test("a failed upload keeps the recording: the next toggle sends the same WAV, and success inserts the text", async () => {
+test("a failed upload discards the recording: the recorder is idle, nothing is locked and the next press records again", async () => {
 	const f = await fixture({ service: "local", url: SITE });
 	f.state.reply = () => Promise.reject(new TypeError("Failed to fetch"));
 	await record(f, loud(1000, 2000, 3000));
 	await act(async () => { f.dictation.toggle(); });
 	assert.equal(f.dictation.error, DICTATION_UNREACHABLE, "a network failure reaching the route");
-	assert.equal(f.dictation.kept, true);
 	assert.equal(f.dictation.phase, "idle");
 	assert.equal(f.button().getAttribute("aria-label"), `Dictation failed: ${DICTATION_UNREACHABLE}`);
-	assert.equal(isDictationActive(), true, "Esc still reaches the kept recording");
+	assert.equal(isDictationActive(), false, "the recorder holds no lock");
+	assert.equal(f.locked, false, "the Language picker is not locked");
 
-	f.state.reply = () => Promise.resolve(Response.json({ message: "Dictation server returned an error (500)" }, { status: 502 }));
+	f.state.reply = undefined;
 	await act(async () => { f.button().click(); });
-	assert.equal(f.state.transcribes.length, 2);
-	assert.equal(f.state.captures, 1, "a retry opens no microphone");
-	assert.equal(Worklet.all.length, 1);
-	assert.deepEqual(new Uint8Array(f.state.transcribes[1]!.init.body as Uint8Array), new Uint8Array(f.state.transcribes[0]!.init.body as Uint8Array));
-	assert.equal(f.dictation.error, "Dictation server returned an error (500)");
-	assert.equal(f.dictation.kept, true);
-
-	f.state.reply = undefined;
-	await act(async () => { f.dictation.toggle(); });
-	assert.equal(f.state.transcribes.length, 3);
-	assert.deepEqual(f.state.appends, ["Hello there."]);
-	assert.equal(f.dictation.kept, false);
+	assert.equal(f.state.captures, 2, "the next press opens the microphone again");
+	assert.equal(f.state.transcribes.length, 1, "the next press sends nothing");
+	assert.equal(f.dictation.phase, "recording");
 	assert.equal(f.dictation.error, null);
-	assert.equal(isDictationActive(), false);
-	await record(f, loud(4000));
-	assert.equal(f.state.captures, 2, "after a success the next toggle records again");
+	await act(async () => { Worklet.all.at(-1)!.audio(loud(4000)); });
+	await act(async () => { f.dictation.toggle(); });
+	assert.deepEqual(samplesOf(f.state.transcribes[1]!), [4000], "the failed recording is never sent again");
+	assert.deepEqual(f.state.appends, ["Hello there."]);
 });
 
-test("Esc discards a kept recording and clears its error; the next toggle records again", async () => {
+test("after a failed upload, Esc leaves the error in place and sends nothing", async () => {
 	const f = await fixture({ service: "local", url: SITE });
 	f.state.reply = () => Promise.resolve(Response.json({ message: "Dictation server returned an error (500)" }, { status: 502 }));
 	await record(f, loud(1000));
 	await act(async () => { f.dictation.toggle(); });
-	assert.equal(f.dictation.kept, true);
 	await act(async () => { window.dispatchEvent(new CustomEvent("lh:kbd-cancel-dictation")); });
-	assert.equal(f.dictation.kept, false);
-	assert.equal(f.dictation.error, null);
-	assert.equal(isDictationActive(), false);
-	f.state.reply = undefined;
-	await record(f, loud(2000));
-	assert.equal(f.state.captures, 2);
-	assert.equal(f.state.transcribes.length, 1, "the discarded recording is never sent again");
-	await act(async () => { f.dictation.toggle(); });
-	assert.deepEqual(samplesOf(f.state.transcribes[1]!), [2000]);
-});
-
-test("the kept recording's tooltip names the retry and the discard", () => {
-	assert.equal(dictationHint(DICTATION_UNREACHABLE, null, true), "Dictation server is not reachable. Press again to retry, or Esc to discard.");
-	assert.equal(dictationHint("Dictation server returned an error (500)", null, true), "Dictation server returned an error (500). Press again to retry, or Esc to discard.");
-	assert.equal(dictationHint(DICTATION_NO_ADDRESS, null, false), DICTATION_NO_ADDRESS);
-	assert.equal(dictationHint(null, DICTATION_TIME_LIMIT, false), DICTATION_TIME_LIMIT);
-	assert.equal(dictationHint(null, null, false), "Dictate");
-});
-
-test("unmounting the page drops a kept recording", async () => {
-	const f = await fixture({ service: "local", url: SITE });
-	f.state.reply = () => Promise.reject(new TypeError("Failed to fetch"));
-	await record(f, loud(1000));
-	await act(async () => { f.dictation.toggle(); });
-	assert.equal(isDictationActive(), true);
-	await f.unmount();
-	assert.equal(isDictationActive(), false);
+	assert.equal(f.dictation.error, "Dictation server returned an error (500)");
+	assert.equal(f.state.transcribes.length, 1);
+	assert.equal(f.dictation.phase, "idle");
 });
 
 test("the route's failures map to the two dictation messages", async () => {
@@ -388,33 +360,33 @@ test("the route's failures map to the two dictation messages", async () => {
 		await record(f, loud(1000));
 		await act(async () => { f.dictation.toggle(); });
 		assert.equal(f.dictation.error, message);
-		assert.equal(f.dictation.kept, true);
-		await act(async () => { f.dictation.cancel(); });
+		assert.equal(f.dictation.phase, "idle");
 	}
 });
 
-test("a failed transcription stops a pending submit; without an address nothing is kept", async () => {
-	const f = await fixture({ service: "local", url: SITE });
-	f.state.reply = () => Promise.resolve(Response.json({ message: "Dictation server returned an error (500)" }, { status: 502 }));
-	await record(f, loud(1000));
-	let sent = false;
-	let finished!: Promise<void>;
-	await act(async () => { finished = f.dictation.finish(); finished.then(() => { sent = true; }, () => {}); });
-	await assert.rejects(finished, { name: "AbortError" });
-	assert.equal(sent, false, "the submit waiting on finish() never runs");
-	assert.equal(f.dictation.error, "Dictation server returned an error (500)", "the error stays visible");
-	assert.deepEqual(f.state.appends, []);
-	await act(async () => { f.dictation.cancel(); });
-
-	f.state.reply = () => Promise.resolve(Response.json({ message: DICTATION_NO_ADDRESS }, { status: 503 }));
-	await record(f, loud(1000));
-	await act(async () => { finished = f.dictation.finish(); finished.catch(() => {}); });
-	await assert.rejects(finished, { name: "AbortError" });
-	assert.equal(f.dictation.error, DICTATION_NO_ADDRESS);
-	assert.equal(f.dictation.kept, false);
-	assert.equal(isDictationActive(), false);
+test("a failed transcription stops the waiting submit; a later submit with the recorder idle goes ahead", async () => {
+	for (const [status, message] of [[502, "Dictation server returned an error (500)"], [503, DICTATION_NO_ADDRESS]] as const) {
+		const f = await fixture({ service: "local", url: SITE });
+		f.state.reply = () => Promise.resolve(Response.json({ message }, { status }));
+		await record(f, loud(1000));
+		let sent = false;
+		let finished!: Promise<void>;
+		await act(async () => { finished = finishDictation(); finished.then(() => { sent = true; }, () => {}); });
+		await assert.rejects(finished, { name: "AbortError" });
+		assert.equal(sent, false, `${status}: the submit waiting on finish() never runs`);
+		assert.equal(f.dictation.error, message, `${status}: the error stays visible`);
+		assert.deepEqual(f.state.appends, []);
+		assert.equal(f.dictation.phase, "idle");
+		assert.equal(isDictationActive(), false);
+		// The next submit finds the recorder idle and goes ahead.
+		await finishDictation();
+		assert.equal(f.state.transcribes.length, 1, `${status}: nothing is sent again`);
+		assert.equal(f.dictation.error, message);
+		await f.unmount();
+		restore?.();
+		restore = undefined;
+	}
 });
-
 test("Deepgram still lets a pending submit go ahead after a lost connection, as on main", async () => {
 	const f = await fixture({ service: "deepgram" });
 	await act(async () => { f.dictation.toggle(); });
@@ -444,7 +416,7 @@ test("the reachability check runs beside the microphone and the meter does not w
 	assert.deepEqual(f.state.appends, ["Hello there."]);
 });
 
-test("an unreachable speech server ends the run at once and keeps nothing", async () => {
+test("an unreachable speech server ends the run at once and discards the audio", async () => {
 	const f = await fixture({ service: "local", url: SITE });
 	const reach = deferred<Response>();
 	f.state.reach = () => reach.promise;
@@ -452,7 +424,6 @@ test("an unreachable speech server ends the run at once and keeps nothing", asyn
 	await act(async () => { reach.resolve(Response.json({ message: DICTATION_UNREACHABLE }, { status: 502 })); });
 	assert.equal(f.dictation.phase, "idle");
 	assert.equal(f.dictation.error, DICTATION_UNREACHABLE);
-	assert.equal(f.dictation.kept, false);
 	assert.equal(f.state.stops, 1, "the microphone stops");
 	assert.equal(f.state.transcribes.length, 0);
 	assert.equal(isDictationActive(), false);
@@ -475,7 +446,6 @@ test("a stop before the check answers waits for it and sends nothing when the se
 	await act(async () => { reach.resolve(Response.json({ message: DICTATION_UNREACHABLE }, { status: 502 })); });
 	await assert.rejects(finished, { name: "AbortError" });
 	assert.equal(f.state.transcribes.length, 0);
-	assert.equal(f.dictation.kept, false);
 });
 
 test("a recording stops at exactly 10 minutes of samples with a note, and is transcribed", async () => {

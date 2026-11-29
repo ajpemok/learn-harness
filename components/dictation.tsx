@@ -98,10 +98,10 @@ export { isDictationActive } from "@/components/dictation-state";
  * /api/stt/transcribe forwards to an OpenAI-compatible server, and the
  * reply's text flushes once like Deepgram's finals. A recording in which no
  * frame rose above the meter floor is not sent. A recording stops by itself
- * at 10 minutes, with a note rather than an error. A failed upload keeps the
- * WAV: the next toggle sends it again and Esc discards it. A failed or
- * cancelled transcription rejects finish(), so a waiting submit sends
- * nothing.
+ * at 10 minutes, with a note rather than an error. A failed upload discards
+ * the recording and shows the error; the next toggle starts a new recording.
+ * A failed or cancelled transcription rejects finish(), so a waiting submit
+ * sends nothing.
  */
 
 /*
@@ -351,8 +351,6 @@ export type Dictation = {
 	error: string | null;
 	/** A note that is not a failure, such as the 10-minute stop (cleared on the next start). */
 	notice: string | null;
-	/** Local Server kept a failed upload's recording: the next toggle sends it again, Esc discards it. */
-	kept: boolean;
 	/** Latest observed RMS, 0..1 — sampled by the meter's own tick, never reset. */
 	levelRef: { current: number };
 	/** Not idle — from the click until the stop completes (the optimistic window). */
@@ -417,7 +415,6 @@ export function useDictation({ append, destination = "primary", disabled = false
 	disabledRef.current = disabled;
 	const [error, setError] = useState<string | null>(null);
 	const [notice, setNotice] = useState<string | null>(null);
-	const [kept, setKept] = useState(false);
 	/** Latest RMS from the worklet — the meter samples this (dictate pattern). */
 	const levelRef = useRef(0);
 	/** Fresh fallback for the next start; a live run retains its own target. */
@@ -469,8 +466,6 @@ export function useDictation({ append, destination = "primary", disabled = false
 	const reachRef = useRef<Promise<boolean> | null>(null);
 	/** Settles the stop's wait for the worklet's flush acknowledgement. */
 	const flushedRef = useRef<(() => void) | null>(null);
-	/** A failed upload's recording, sent again by the next toggle. */
-	const keptRef = useRef<{ wav: Uint8Array<ArrayBuffer>; language: DictationLanguage } | null>(null);
 	/** Set before a Local Server cleanup that did not transcribe: waiting finish() calls reject with it. */
 	const stoppedRef = useRef<DOMException | null>(null);
 
@@ -531,8 +526,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 			appendPendingRef.current = false;
 			appendFailureRef.current = failed;
 			if (failed) setError(failed.error instanceof Error ? failed.error.message : "Dictation transcript could not be applied");
-			// A kept Local Server recording holds the owner, so Esc reaches it and no other run starts.
-			if (recordingOwner === owner && !keptRef.current) {
+			if (recordingOwner === owner) {
 				recordingOwner = null;
 				recordingTarget = null;
 				setDictationActive(false);
@@ -786,7 +780,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 	}, [openSocket, cleanup, getDictation, owner, primary, setPhase]);
 
 	/** Local Server: send one WAV and flush the reply's text. A failed upload
-	 *  keeps the WAV for the next toggle, except when there is no address. */
+	 *  discards the recording and shows the error. */
 	const upload = useCallback(async (gen: number, wav: Uint8Array<ArrayBuffer>, language: DictationLanguage) => {
 		const controller = new AbortController();
 		abortRef.current = controller;
@@ -814,14 +808,9 @@ export function useDictation({ append, destination = "primary", disabled = false
 			failure = DICTATION_UNREACHABLE;
 		}
 		if (failure === null) {
-			keptRef.current = null;
-			setKept(false);
 			cleanup();
 			return;
 		}
-		const keep = failure !== DICTATION_NO_ADDRESS;
-		keptRef.current = keep ? { wav, language } : null;
-		setKept(keep);
 		setError(failure);
 		stopLocal();
 	}, [cleanup, stopLocal]);
@@ -868,18 +857,6 @@ export function useDictation({ append, destination = "primary", disabled = false
 		await upload(gen, pcmToWav(frames), languageRef.current);
 	}, [cleanup, stopLocal, upload]);
 
-	/** Sends the kept recording again into the run's original destination. */
-	const retry = useCallback(() => {
-		const kept = keptRef.current;
-		if (!kept) return;
-		setError(null);
-		setNotice(null);
-		appendFailureRef.current = null;
-		serviceRef.current = "local";
-		setPhase("stopping");
-		void upload(++genRef.current, kept.wav, kept.language);
-	}, [setPhase, upload]);
-
 	const stop = useCallback(() => {
 		const gen = genRef.current;
 		if (phaseRef.current !== "recording" && phaseRef.current !== "connecting") return;
@@ -919,18 +896,11 @@ export function useDictation({ append, destination = "primary", disabled = false
 	stopRef.current = stop;
 
 	const cancel = useCallback(() => {
-		const discarding = keptRef.current !== null;
-		if (phaseRef.current === "idle" && !discarding) return;
+		if (phaseRef.current === "idle") return;
 		// Discard first, teardown second — cleanup() flushes, and the now-empty
 		// buffer makes that flush a no-op. Also kills a "stopping" run: the
 		// flush already underway is abandoned (its timer is cleared inside).
 		bufferRef.current = [];
-		// Esc also discards a kept Local Server recording and its error.
-		keptRef.current = null;
-		if (discarding) {
-			setKept(false);
-			setError(null);
-		}
 		if (serviceRef.current === "local") stopLocal();
 		else cleanup();
 	}, [cleanup, stopLocal]);
@@ -962,14 +932,11 @@ export function useDictation({ append, destination = "primary", disabled = false
 	}, [finish, primary]);
 
 	const toggleFor = useCallback((destination?: DictationDestination) => {
-		// A kept Local Server recording is sent again before any new run can start.
-		if (phaseRef.current === "idle") {
-			if (keptRef.current) retry();
-			else void start(destination);
-		} else if (phaseRef.current === "recording" || phaseRef.current === "connecting") stop();
+		if (phaseRef.current === "idle") void start(destination);
+		else if (phaseRef.current === "recording" || phaseRef.current === "connecting") stop();
 		// Focus chooses where to START. An active run always stops into its
 		// original destination, even after focus moves to a different field.
-	}, [retry, start, stop]);
+	}, [start, stop]);
 	const toggle = useCallback(() => toggleFor(), [toggleFor]);
 
 	// One shared pair of shortcut listeners, regardless of widget count:
@@ -980,9 +947,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 		return () => {
 			// Navigation cancels capture: invalidate every pending await before
 			// releasing resources, and never append into a different page's input.
-			// A kept Local Server recording is dropped with the page.
 			bufferRef.current = [];
-			keptRef.current = null;
 			if (serviceRef.current === "local") stopLocal(false);
 			else cleanup(false);
 		};
@@ -996,7 +961,6 @@ export function useDictation({ append, destination = "primary", disabled = false
 		finishFor,
 		error,
 		notice,
-		kept,
 		levelRef,
 		active: phase !== "idle",
 		toggle,
@@ -1005,13 +969,6 @@ export function useDictation({ append, destination = "primary", disabled = false
 		cancel,
 		clearError: () => setError(null),
 	};
-}
-
-/** The idle button's tooltip: the error, with the retry and discard keys when
- *  Local Server kept the recording, else the note, else "Dictate". */
-export function dictationHint(error: string | null, notice: string | null, kept: boolean): string {
-	if (error && kept) return `${error}. Press again to retry, or Esc to discard.`;
-	return error ?? notice ?? "Dictate";
 }
 
 /**
@@ -1027,7 +984,7 @@ export function dictationHint(error: string | null, notice: string | null, kept:
  *             (full text in the tooltip), cleared on the next click.
  */
 export function DictationBar({ dictation, disabled = false }: { dictation: Dictation; disabled?: boolean }) {
-	const { phase, error, notice, kept, levelRef, toggle, active, clearError, blocked } = dictation;
+	const { phase, error, notice, levelRef, toggle, active, clearError, blocked } = dictation;
 	const { open: openSettings } = useSettingsDialog();
 	/** The keyless click (zero-keys wave, owner dictation trio): the errored
 	 *  idle button deep-links Settings → Keys → the Deepgram row and clears
@@ -1081,7 +1038,7 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 		return (
 			<Hint
 				// The error line truncates in the button; its tooltip reveals it.
-				label={dictationHint(error, notice, kept)}
+				label={error ?? notice ?? "Dictate"}
 				action={error ? undefined : "toggle-dictation"}
 				side="top"
 			>

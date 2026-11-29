@@ -962,7 +962,6 @@ export function Chat({
 		active: recording.destinationId === "main" && recording.active,
 		error: recording.destinationId === "main" ? recording.error : null,
 		notice: recording.destinationId === "main" ? recording.notice : null,
-		kept: recording.destinationId === "main" && recording.kept,
 		blocked: recording.destinationId !== "main" && recording.active,
 	};
 	/* When a dictation run ends, the bare composer takes focus (owner
