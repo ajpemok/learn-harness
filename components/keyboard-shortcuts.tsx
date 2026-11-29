@@ -119,6 +119,11 @@ export function KeyboardShortcuts() {
 			// pass through so the field keeps them. Tab already returned above.
 			if (isTypingSurface(e) && !(e.metaKey || e.ctrlKey || e.altKey)) return;
 
+			// Claim every resolved chord so the browser's own action (Mod+D
+			// opens the bookmark dialog) never runs as well. This holds when
+			// no mounted surface answers and when dictation is out of scope.
+			if (e.metaKey || e.ctrlKey || e.altKey) e.preventDefault();
+
 			// Dispatch: global commands we own run here; surface commands
 			// ride the window event for the mounted surface to catch.
 			switch (action) {

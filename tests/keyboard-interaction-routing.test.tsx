@@ -230,3 +230,20 @@ it("legacy unprovided scopes ignore their containing dialog, but reject hidden f
 	modal.hidden = true; assert.equal(isInteractionScopeEligible(get("own")), true);
 	get("own").hidden = true; assert.equal(isInteractionScopeEligible(get("own")), false);
 });
+
+it("every resolved Ctrl, Meta or Alt chord claims the event, even when no surface answers", async () => {
+	const f = fixture();
+	await f.render(<><Shortcuts /><div data-testid="modal" tabIndex={-1} /></>);
+	// No surface listens for these: the browser action must still not run.
+	assert.equal((await f.key(document.body, "k", { code: "KeyK", ctrlKey: true })).defaultPrevented, true);
+	assert.equal((await f.key(document.body, "b", { code: "KeyB", metaKey: true })).defaultPrevented, true);
+	// Dictation skipped by the interaction-scope check still claims Mod+D.
+	const remove = f.addLayer("modal", "modal", get("modal")); get("modal").focus();
+	try {
+		assert.equal((await f.key(get("modal"), "d", { code: "KeyD", ctrlKey: true })).defaultPrevented, true);
+	} finally { remove(); }
+	// A chord the registry does not resolve stays with the browser.
+	assert.equal((await f.key(document.body, "e", { code: "KeyE", ctrlKey: true })).defaultPrevented, false);
+	// Bare keys keep their current handling.
+	assert.equal((await f.key(document.body, "F2", { code: "F2" })).defaultPrevented, false);
+});
