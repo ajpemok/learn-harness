@@ -26,6 +26,7 @@ import {
 	defaultBinding,
 	eventBinding,
 	formatBinding,
+	isBrowserRuntime,
 	loadOverrides,
 	saveOverrides,
 	type KeyAction,
@@ -72,6 +73,10 @@ export function KeyboardSection() {
 	useEffect(() => {
 		setOverrides(loadOverrides());
 	}, [nonce, revision]);
+
+	// The browser note renders after mount, so server and client markup agree.
+	const [browser, setBrowser] = useState(false);
+	useEffect(() => { setBrowser(isBrowserRuntime()); }, []);
 
 	// The capture listener — only while a rebind is armed.
 	useEffect(() => {
@@ -128,6 +133,9 @@ export function KeyboardSection() {
 
 	return (
 		<>
+			{browser && <p data-testid="kbd-browser-note" className="text-xs text-muted-foreground">
+				Your browser keeps {formatBinding("mod+n")}, {formatBinding("mod+t")} and {formatBinding("mod+w")}. They never reach this page.
+			</p>}
 			{rebindError && rebinding && <p role="alert" className="text-xs text-destructive">{rebindError}</p>}
 			{SCOPES.map(({ scope, label }) => {
 				const actions = KEYBOARD_ACTIONS.filter((a) => a.scope === scope);

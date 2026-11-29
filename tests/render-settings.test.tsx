@@ -512,6 +512,12 @@ describe("KeyboardSection (thin SSR)", () => {
 		assert.ok(html.includes("kbd-scope-chat"));
 	});
 
+	it("server markup carries no browser note", () => {
+		const html = renderToStaticMarkup(<KeyboardSection />);
+		assert.ok(!html.includes("kbd-browser-note"), "the note renders after mount");
+		assert.ok(!html.includes("Your browser keeps"));
+	});
+
 	it("open-settings is in the registry with the settings chord", () => {
 		const def = KEYBOARD_ACTIONS.find((a) => a.id === "open-settings");
 		assert.ok(def, "the action exists");

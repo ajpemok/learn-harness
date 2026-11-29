@@ -154,3 +154,20 @@ describe("core rebinds refuse a key another action uses", () => {
 		assert.equal(host.querySelector(`[data-testid="kbd-row-find"] kbd`)!.textContent, formatBinding("mod+k"));
 	});
 });
+
+describe("the browser note in Settings > Keyboard", () => {
+	const note = (host: HTMLElement) => host.querySelector(`[data-testid="kbd-browser-note"]`)?.textContent ?? null;
+
+	it("a browser names the three chords it keeps, in this platform's format", async () => {
+		const host = await mount();
+		assert.equal(note(host), `Your browser keeps ${formatBinding("mod+n")}, ${formatBinding("mod+t")} and ${formatBinding("mod+w")}. They never reach this page.`);
+	});
+
+	it("the desktop app shows no note", async () => {
+		Object.assign(window, { lh: {} });
+		try {
+			const host = await mount();
+			assert.equal(note(host), null);
+		} finally { Reflect.deleteProperty(window, "lh"); }
+	});
+});
