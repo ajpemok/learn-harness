@@ -1052,7 +1052,7 @@ describe("cancelling", () => {
 		assert.equal(cacheIdlePending(s.chatId), false);
 	});
 
-	it("server shutdown clears every timer and aborts every refresh", () => {
+	it("server shutdown clears every timer, including the capture expiry timers, and aborts every refresh", () => {
 		const url = (file: string) => JSON.stringify(new URL(`../src/server/${file}`, import.meta.url).href);
 		const fixture = fs.mkdtempSync(path.join(directory, "shutdown-"));
 		try {
@@ -1080,7 +1080,7 @@ describe("cancelling", () => {
 					clock,
 				};
 				for (const chatId of ['waiting', 'refreshing']) {
-					captureRequests(chatId, () => ({ result: () => Promise.resolve(reply) }), () => ({ retention: undefined, level: undefined }))(model, { messages: [] });
+					captureRequests(chatId, () => ({ result: () => Promise.resolve(reply) }), () => ({ retention: undefined, level: undefined }), undefined, expiry)(model, { messages: [] });
 					await new Promise((resolve) => setImmediate(resolve));
 					scheduleCacheIdle(chatId, host);
 				}
@@ -1108,6 +1108,8 @@ describe("cancelling", () => {
 });
 
 // ── the chat handler ────────────────────────────────────────────────────────
+				const expiryTimers = [];
+				const expiry = { setTimer: () => { const timer = { cleared: false }; expiryTimers.push(timer); return timer; }, clearTimer: (timer) => { timer.cleared = true; } };
 
 describe("chat-handler wiring", () => {
 	it("a settled turn schedules the idle check and the next turn cancels it before any request", async () => {
@@ -1117,8 +1119,10 @@ describe("chat-handler wiring", () => {
 		const chat = chatStore.createChat("handler idle cache");
 		const pendingAtRequest: boolean[] = [];
 		const stream: StreamFunction = (m, c, options) => {
+				assert.equal(expiryTimers.filter((timer) => !timer.cleared).length, 2, 'each capture has an expiry timer');
 			pendingAtRequest.push(cacheIdlePending(chat.id));
 			return faux.streamSimple(m, c, options);
+				assert.equal(expiryTimers.every((timer) => timer.cleared), true, 'shutdown clears the capture expiry timers');
 		};
 		piModels().setProvider(createProvider({ id: "anthropic", models: [MODEL], auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } }, api: { stream, streamSimple: stream } }));
 		try {

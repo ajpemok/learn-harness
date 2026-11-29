@@ -157,7 +157,11 @@ It also records the wall clock time of the last send, for records only.
 An entry expires at its last send time plus the cache lifetime.
 A successful idle cache refresh moves the last send times to the refresh's and the expiry to the new send time plus the same lifetime.
 It never changes the conversation request's send time.
-A read deletes an expired entry, every new request deletes all expired entries, and deleting a session deletes its entry.
+Each entry, pending or readable, has a timer that deletes it when it expires, whether or not a window is open and whether or not another request is sent.
+A successful refresh moves that timer with the expiry.
+The timer is unref'd, so it never keeps the server process alive.
+Replacing, reading after expiry or clearing the entry clears its timer, and server shutdown clears every one.
+A read also deletes an expired entry, every new request deletes all expired entries, and deleting a session deletes its entry.
 
 #### When the Cached-Prefix Request Runs
 
