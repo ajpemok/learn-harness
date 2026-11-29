@@ -514,6 +514,22 @@ test("a stop before the check answers waits for it and sends nothing when the se
 	assert.equal(f.state.transcribes.length, 0);
 });
 
+test("a submit before any audio exists goes ahead when the check fails during the stop", async () => {
+	const f = await fixture({ service: "local", url: SITE });
+	const reach = deferred<Response>();
+	f.state.reach = () => reach.promise;
+	await record(f);
+	// The stop waits for the worklet's flush; the failed check lands meanwhile.
+	Worklet.all[0]!.acknowledges = false;
+	let finished!: Promise<void>;
+	await act(async () => { finished = f.dictation.finish(); finished.catch(() => {}); });
+	await act(async () => { reach.resolve(Response.json({ message: DICTATION_UNREACHABLE }, { status: 502 })); });
+	await act(async () => { await new Promise((done) => setTimeout(done, WORKLET_FLUSH_TIMEOUT_MS + 50)); });
+	await finished;
+	assert.equal(f.dictation.phase, "idle");
+	assert.equal(f.state.transcribes.length, 0, "nothing was recorded, so nothing is sent");
+});
+
 test("a recording stops at exactly 10 minutes of samples with a note, and is transcribed", async () => {
 	const f = await fixture({ service: "local", url: SITE });
 	const frame = Int16Array.from({ length: FRAME }, (_, i) => (i % 2 ? 4000 : -4000));

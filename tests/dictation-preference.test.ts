@@ -128,6 +128,31 @@ function mergingServer(dictation: DictationSettings, bodies: unknown[], hold?: (
 	};
 }
 
+test("a refresh asked for during a save that then fails still reads the settings", async () => {
+	let service: "deepgram" | "local" = "deepgram";
+	let gets = 0;
+	let failSave: () => void = () => {};
+	const store = createDictationLanguageStore(async (_url, init) => {
+		if (init?.method === "PUT") {
+			await new Promise<void>((resolve) => { failSave = resolve; });
+			return Response.json({ error: "no" }, { status: 500 });
+		}
+		gets++;
+		return Response.json({ settings: { version: 1, dictation: { language: "en", service, url: "http://site:9000/v1" } }, dictationDefaults: { service: "deepgram", url: "", model: "whisper-1" } });
+	});
+	assert.equal((await store.getDictation()).service, "deepgram");
+	// Another tab switches the site to Local Server while this tab saves a language.
+	service = "local";
+	const saving = store.save("fr");
+	const refreshed = store.load(true);
+	await new Promise((resolve) => setImmediate(resolve));
+	failSave();
+	assert.equal(await saving, false);
+	await refreshed;
+	assert.equal(gets, 2, "the refresh reads after the failed save");
+	assert.equal((await store.getDictation()).service, "local");
+});
+
 test("a language save sends only the language, so the service, address and model survive", async () => {
 	const bodies: unknown[] = [];
 	const store = createDictationLanguageStore(mergingServer({ language: "pl", service: "local", url: "http://site:9000/v1", model: "small" }, bodies));

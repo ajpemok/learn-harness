@@ -16,7 +16,7 @@ import { normalizeBaseUrl, type DictationSettings } from "../core/settings.ts";
 import { dictationEnvDefaults, resolveDictation } from "../core/settings-resolution.ts";
 
 /** The speech server's deadline, covering the reply body as well. */
-export const STT_DEADLINE_MS = 60_000;
+export const STT_DEADLINE_MS = 90_000;
 /** The reachability check's deadline. */
 export const STT_REACH_DEADLINE_MS = 3_000;
 /** The most of a speech server's reply the app server reads. */

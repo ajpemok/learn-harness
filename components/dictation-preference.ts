@@ -47,7 +47,12 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 	};
 
 	function load(refresh = false): Promise<DictationLanguage> {
-		if (writing) return getLanguage();
+		if (writing) {
+			// A refresh asked for during a save still reads once the save has
+			// settled, because a failed save confirms nothing.
+			if (refresh) return writing.then(() => load(true));
+			return getLanguage();
+		}
 		if (reading && !refresh) return reading;
 		if (!refresh && !needsRead && snapshot.language !== undefined) return Promise.resolve(snapshot.language);
 		const version = ++revision;

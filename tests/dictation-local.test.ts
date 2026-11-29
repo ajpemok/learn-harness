@@ -322,7 +322,7 @@ describe("forwarding to the transcription server", () => {
 		controller.abort();
 		assert.deepEqual(await pending, { ok: false, status: 502, message: DICTATION_UNREACHABLE });
 		await upstreamClosed;
-		assert.ok(Date.now() - at < 5_000, "well before the 60-second deadline");
+		assert.ok(Date.now() - at < 5_000, "well before the 90-second deadline");
 	});
 
 	it("an empty transcript is a success with empty text", async () => {
@@ -538,13 +538,13 @@ describe("the transcribe and settings routes", () => {
 		assert.equal(server.received.length, 0);
 	});
 
-	it("over real HTTP, the handler rejects a declared or an actual body above the cap with 413 and accepts one at the cap", async () => {
+	it("served over HTTP without the proxy, the handler answers 413 to a declared or an actual body above the cap; called directly, it accepts one at the cap", async () => {
 		const server = await started();
 		writeSettings({ version: 1, dictation: { service: "local", url: server.url } });
 		const send = await routeServer(POST);
 		const declared = await send({ "Content-Type": "audio/wav", "Content-Length": LOCAL_DICTATION_MAX_WAV_BYTES + 1 }, 1024 * 1024, false);
 		assert.equal(declared.status, 413);
-		assert.ok(declared.written < LOCAL_DICTATION_MAX_WAV_BYTES, "the handler answers a declared oversized body without reading it");
+		assert.ok(declared.written < LOCAL_DICTATION_MAX_WAV_BYTES, "the 413 came back before the client had sent a body of the declared size");
 		const actual = await send({ "Content-Type": "audio/wav", "Transfer-Encoding": "chunked" }, LOCAL_DICTATION_MAX_WAV_BYTES + 1);
 		assert.equal(actual.status, 413);
 		const atCap = pcmToWav([new Int16Array(LOCAL_DICTATION_MAX_SAMPLES)]);

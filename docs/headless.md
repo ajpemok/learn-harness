@@ -177,12 +177,15 @@ size matches the body, then 16-bit PCM, one channel, 16,000 Hz. The route answer
 request body, up to 26 MiB, before the route runs, so a client sees the 413 after
 it has sent the body, not while it is still uploading.
 
-The app server waits up to 60 seconds for the speech server, and a cancel in the
+The app server waits up to 90 seconds for the speech server, and a cancel in the
 browser aborts that request. When the speech server is off or does not answer in
 time, dictation shows `Dictation server is not reachable`. Any other failed reply
 shows `Dictation server returned an error (<status>)`. In both cases the browser
 discards the recording and the dictation control returns to idle with the error
-shown. The next press starts a new recording. A submit made while the recording
+shown. The next press starts a new recording. When the server address is cleared
+during a recording, the stop shows `Dictation needs a server address` and discards
+the recording, and pressing the main dictation button then opens Settings at the
+Server Address row. A submit made while the recording
 is still being transcribed waits for it. When that transcription fails or is
 cancelled, the submit sends nothing and the draft stays in its field. A later
 submit sends the draft as usual.

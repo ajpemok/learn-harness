@@ -678,6 +678,9 @@ export function useDictation({ append, destination = "primary", disabled = false
 			reachRef.current = reach;
 			void reach.then((reachable) => {
 				if (reachable || gen !== genRef.current) return;
+				// A stop under way reads this result itself after the flush, so a
+				// recording with no audio still lets its waiting submit go ahead.
+				if (phaseRef.current === "stopping") return;
 				setError(DICTATION_UNREACHABLE);
 				stopLocal();
 			});
