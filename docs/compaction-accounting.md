@@ -281,10 +281,14 @@ The server then logs a warning naming the chat, and the turn goes ahead.
 A refresh that settles later still records its usage under the message it noted before it was sent, and changes neither the capture nor the timer.
 Deleting the session clears the timer and aborts a refresh in flight, and server shutdown clears every timer and aborts every refresh.
 
-When the timer fires, the server first computes the fingerprint of the credential Pi resolves now.
+When the timer fires, the server first reads the chat's capture and stops when none is alive.
+It then reads the settings.
+When warming and idle compaction are both off, it stops before the credential lookup, the chat reread and the engine build.
+In that case it also deletes the capture when **Reuse Prompt Cache for Compaction Summaries** is off, because nothing else reads it.
+Otherwise the server computes the fingerprint of the credential Pi resolves now.
 Then each of these stops the policy for the session until the next turn settles:
 
-1. The chat has no live capture, or the capture is not the one the timer was set for.
+1. The capture is gone or is not the one the timer was set for.
 2. A turn is running, a compaction is in flight or the server drains.
 3. No window has the app open, counted as open `/api/events` subscriptions.
 4. The conversation no longer resolves, resolves to a model other than the captured one, or its connection does not allow background use.

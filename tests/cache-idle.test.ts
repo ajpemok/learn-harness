@@ -399,6 +399,34 @@ describe("stop conditions", () => {
 	});
 
 	it("4. the conversation no longer resolves, changed model, or may not run in the background", async () => {
+	it("2. warming and idle compaction off: the check stops before the credential lookup, the chat read and the engine build", async (t) => {
+		for (const prefixSummary of [false, true]) {
+			const work: string[] = [];
+			const s = await scheduled(`stop switches off, prefix summary ${prefixSummary}`, {
+				settings: settingsWith({ enabled: false }, { idleCompaction: false, prefixSummary }),
+				host: {
+					conversationSpec: () => { work.push("conversation resolved"); return { provider: "anthropic", id: MODEL.id }; },
+					engineFor: () => { work.push("engine built"); throw new Error("not built"); },
+				},
+			});
+			const getAuth = t.mock.method(piModels(), "getAuth");
+			const getChat = t.mock.method(chatStore, "getChat");
+			try {
+				await assertStops(s, `prefix summary ${prefixSummary}`);
+			} finally {
+				getAuth.mock.restore();
+				getChat.mock.restore();
+			}
+			assert.equal(getAuth.mock.callCount(), 0, "no credential lookup");
+			assert.equal(getChat.mock.callCount(), 0, "no chat read");
+			assert.deepEqual(work, []);
+			if (prefixSummary) {
+				assert.ok(lastRequestOf(s.chatId, s.clock.t), "the cached-prefix summary may still read the capture");
+				clearLastRequest(s.chatId);
+			} else assert.equal(lastRequestOf(s.chatId, s.clock.t), undefined, "nothing reads the capture, so it is cleared");
+		}
+	});
+
 		const cases: Array<[string, Parameters<typeof hostFor>[2]]> = [
 			["no spec", { host: { conversationSpec: () => null } }],
 			["engine unavailable", { host: { engineFor: () => { throw new Error("catalog has no model"); } } }],
