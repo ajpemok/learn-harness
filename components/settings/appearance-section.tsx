@@ -367,7 +367,7 @@ export function AppearanceSection({
 						Reset All
 					</button>
 				</div>
-				<div className="grid grid-cols-2 gap-x-10 gap-y-2">
+				<div className="grid grid-cols-1 gap-x-10 gap-y-2 sm:grid-cols-2">
 					{THEME_COLOR_KEYS.map((key) => (
 						<ColorOverrideRow
 							key={key}

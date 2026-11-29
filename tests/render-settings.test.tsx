@@ -64,7 +64,7 @@ describe("SettingsDialog (the designed surface, SSR)", () => {
 			["core-plugins", "Core Plugins", "plug"],
 			["plugins", "Community Plugins", "puzzle"],
 		];
-		assert.ok(document.querySelector('[data-testid="settings-nav"]')!.classList.contains("w-48"), "approved 192px sidebar leaves room for the icon and Community Plugins label");
+		assert.ok(document.querySelector('[data-testid="settings-nav"]')!.classList.contains("sm:w-48"), "approved 192px sidebar leaves room for the icon and Community Plugins label");
 		assert.ok(document.querySelector('[data-testid="settings-dialog"]')!.classList.contains("w-[920px]"), "overall dialog width is unchanged");
 		const buttons = [...document.querySelectorAll('[data-testid="settings-nav"] button')];
 		assert.deepEqual(buttons.map(button => button.textContent), expected.map(([, label]) => label));
@@ -565,5 +565,33 @@ describe("Settings text", () => {
 		/>);
 		for (const text of [">Concurrent Worker Requests</span>", ">File Access</span>", ">Restrict to Listed Folders</span>", ">Add Folder</button>",
 			">Include Reasoning in Token Estimates (OpenAI Responses Only)</span>", ">Show Advanced Settings</button>", 'aria-label="Allowed Folder Path"']) assert.ok(html.includes(text), text);
+	});
+});
+
+describe("Settings at phone width", () => {
+	it("below sm the section list is a scrolling row above full-width content; from sm the side list returns", () => {
+		const { document } = parseHTML(renderToStaticMarkup(<SettingsDialogBody onClose={() => {}} />));
+		const nav = document.querySelector('[data-testid="settings-nav"]')!;
+		for (const name of ["flex", "overflow-x-auto", "border-b", "sm:flex-col", "sm:w-48", "sm:overflow-y-auto", "sm:border-r", "sm:border-b-0"]) assert.ok(nav.classList.contains(name), name);
+		assert.ok(!nav.classList.contains("flex-col") && !nav.classList.contains("w-48"), "no side column below sm");
+		const columns = nav.parentElement!;
+		for (const name of ["flex-col", "sm:flex-row"]) assert.ok(columns.classList.contains(name), name);
+		const content = document.querySelector('[data-testid="settings-content"]')!;
+		for (const name of ["min-h-0", "min-w-0", "flex-1"]) assert.ok(content.classList.contains(name), name);
+		const button = document.querySelector('[data-testid="settings-nav-plugins"]')!;
+		for (const name of ["whitespace-nowrap", "sm:w-full", "sm:whitespace-normal"]) assert.ok(button.classList.contains(name), name);
+	});
+
+	it("a row lets its control drop under its label below sm and keeps one line from sm", () => {
+		const { document } = parseHTML(renderToStaticMarkup(<SettingsRow label="Label" testid="row">x</SettingsRow>));
+		const row = document.querySelector('[data-testid="row"]')!;
+		for (const name of ["flex-wrap", "sm:flex-nowrap", "gap-x-4"]) assert.ok(row.classList.contains(name), name);
+		const label = row.firstElementChild!;
+		for (const name of ["min-w-0", "flex-[1_1_9rem]", "sm:flex-initial"]) assert.ok(label.classList.contains(name), name);
+	});
+
+	it("the colour overrides take one column below sm and two from sm", () => {
+		const html = renderAppearance(undefined);
+		assert.ok(html.includes('class="grid grid-cols-1 gap-x-10 gap-y-2 sm:grid-cols-2"'));
 	});
 });
