@@ -42,6 +42,7 @@ RUN apt-get update \
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/headless-check/headless-image-check.mjs ./src/agent/subagents/headless-image-check.mjs
 COPY --from=build --chown=node:node /app/scripts/smoke-shutdown-runtime.mjs ./scripts/smoke-shutdown-runtime.mjs
+COPY --from=build --chown=node:node /app/electron/chatgpt.cjs ./electron/chatgpt.cjs
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \

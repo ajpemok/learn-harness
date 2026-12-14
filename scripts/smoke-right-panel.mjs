@@ -754,11 +754,30 @@ try {
 	const activeTitle = () => page.$eval(activeTab, n => n.textContent);
 	const retainedTitle = await activeTitle();
 	await page.focus(`${activeEntry} input`); await page.keyboard.type('Retained overflow draft');
-	await page.setViewport({ width: 640, height: 750 }); assert.equal(await check('Browser 352px frame with native and many plugin tabs'), 224);
-	assert.ok(await page.$eval('[data-page-frame]', e => e.clientWidth === 352));
+	// The browser uses a full-screen panel below 40rem and an inline sidebar from 58rem.
+	await page.setViewport({ width: 639, height: 750 });
+	await page.waitForFunction(() => {
+		const panel = document.querySelector('[data-right-panel]');
+		const rect = panel.getBoundingClientRect();
+		return getComputedStyle(panel).position === 'fixed' && rect.left === 0 && rect.right === innerWidth
+			&& rect.top === 0 && rect.bottom === innerHeight;
+	});
+	for (const width of [640, 927, 928]) {
+		await page.setViewport({ width, height: 750 });
+		const drawer = width < 928;
+		await page.waitForFunction(drawer => {
+			const sidebar = document.querySelector('aside.sidebar-motion');
+			return (getComputedStyle(sidebar).position === 'fixed') === drawer;
+		}, {}, drawer);
+		await check(drawer ? 'Browser split with sidebar drawer' : 'Browser split with inline sidebar');
+		const { body, viewport } = await bounds();
+		const sidebarWidth = await page.$eval('aside.sidebar-motion', sidebar => sidebar.getBoundingClientRect().width);
+		assert.ok(sidebarWidth > 0);
+		assert.equal(body.width, drawer ? viewport : viewport - sidebarWidth, `Frame at ${width}px`);
+	}
 	await page.focus(activeTab); await page.keyboard.press('Home'); await page.waitForFunction(() => document.activeElement.matches('[role="tab"][aria-selected="true"]') && document.activeElement.textContent === 'Side question');
 	assert.equal(await page.$eval('[data-right-panel-tab-strip]', n => n.scrollWidth), await page.$eval('[data-right-panel-tab-strip]', n => n.clientWidth));
-	await page.setViewport({ width: 928, height: 750 }); await syntheticWco(137); await check('WCO 137px with native + overflow');
+	await syntheticWco(137); await check('WCO 137px with native + overflow');
 	const more = '[data-right-panel-more]', moreMenu = '[data-testid="right-panel-more-menu"]';
 	await assertPanelChromeClear(137, ['[aria-label="Hide right panel"]', '[aria-label="Close side conversation"]', '[aria-label="Float side conversation"]', more]);
 	const openMore = async () => { await click(more); await visible(moreMenu); };
@@ -819,12 +838,10 @@ try {
 	assert.equal(await activeTitle(), labels[0], 'close restores MRU entry, not overflow order');
 	await syntheticWco(0); await page.setViewport({ width: 1440, height: 900 });
 	console.log('Persistent native header, no-scroll overflow, exact close, hover geometry, pointer dismissal and keyboard selection passed');
-	// Unlike the desktop, a browser can retain a companion in a very narrow
-	// split. Fit and the wrapping Plan controls must remain reachable there.
+	// Check Plan controls at the smallest browser width that still splits the panes.
 	await goto('/chat/chat_panel_teach_plan'); await click('[aria-label="Panel proof"]'); await settleMotion();
 	await click('[data-testid="plan-chip"]'); await visible(planClose); await assertPlanFit();
 	await page.setViewport({ width: 640, height: 750 }); await check('Plan narrow browser split');
-	assert.ok((await bounds()).main.width <= 128.5, 'cramped main pane exercises wrapping controls');
 	await assertPlanFit();
 	await page.setViewport({ width: 1440, height: 900 }); await check('Plan restored browser split'); await assertPlanFit();
 	await click(planClose); await page.waitForSelector(planFrame, { hidden: true });

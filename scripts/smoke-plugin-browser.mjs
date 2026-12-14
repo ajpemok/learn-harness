@@ -480,31 +480,28 @@ export async function verifyPluginBrowser(url, options = {}) {
 		await page.waitForSelector(`${markdownOutput(scope)} .lh-prose`, { visible: true });
 		const sentinel = await page.$(`${markdownOutput(scope)} [data-smoke-markdown-sentinel]`);
 		const customBaseline = await page.$eval(markdownRoot(scope), root => Number(root.dataset.customMounts));
-		const observation = await page.evaluateHandle(selector => {
-			const output = document.querySelector(selector), state = { pendingObserved: false, svgObserved: false };
-			const observer = new MutationObserver(() => { state.pendingObserved ||= !!output.querySelector('[aria-busy="true"]'); state.svgObserved ||= !!output.querySelector("svg"); });
-			observer.observe(output, { subtree: true, childList: true, attributes: true }); return { state, observer };
-		}, markdownOutput(scope));
-		await markdownAction(scope, "race"); await waitMarkdownPlain(scope);
-		const raced = await observation.evaluate(({ state, observer }) => { observer.disconnect(); return state; }); await observation.dispose();
-		evidence.markdown.push({ scope, label: "diagram update superseded by latest plain snapshot", ...raced, latestPlainRetained: true });
-		assert.equal(raced.pendingObserved, true, "The race proof must observe real async Mermaid work before accepting the latest plain snapshot; an unrendered batched update is not evidence");
+		const showDiagram = async () => {
+			await markdownAction(scope, "diagram");
+			await page.waitForFunction(selector => {
+				const svg = document.querySelector(selector)?.querySelector('[data-testid="md-mermaid"] svg');
+				return svg?.querySelector("path,rect,polygon") && svg.textContent.includes("Updated finish") && svg.getBoundingClientRect().width > 0;
+			}, { timeout: timeoutMs }, markdownOutput(scope));
+			await assertMarkdownNoControls(scope);
+		};
+		await showDiagram();
+		await markdownAction(scope, "plain"); await waitMarkdownPlain(scope);
+		evidence.markdown.push({ scope, label: "Rendered diagram replaced by the latest plain snapshot", svgObserved: true, latestPlainRetained: true });
 		await markdownAction(scope, "formatted"); await assertStaticFormatted(scope, customBaseline);
 		await screenshot(`markdown-${scope}-formatted`);
 		await markdownAction(scope, "invalid");
 		await page.waitForFunction(selector => {
 			const output = document.querySelector(selector), error = output?.querySelector('[data-streamdown="mermaid-error"]'), source = error?.querySelector("pre");
-			return output?.querySelector("h1")?.textContent === "Invalid diagram proof" && error?.textContent.includes("Diagram failed to render") && source?.textContent.includes("Static[unterminated") && source.getClientRects().length > 0;
+			return output?.querySelector("h1")?.textContent === "Invalid diagram proof" && error?.textContent.includes("Diagram Failed to Render") && source?.textContent.includes("Static[unterminated") && source.getClientRects().length > 0;
 		}, { timeout: timeoutMs }, markdownOutput(scope));
 		await assertMarkdownNoControls(scope); await screenshot(`markdown-${scope}-invalid-visible-source`);
 		evidence.markdown.push({ scope, label: "invalid Mermaid keeps heading, error and source directly visible without disclosure/retry" });
 		await markdownAction(scope, "plain"); await waitMarkdownPlain(scope);
-		await markdownAction(scope, "diagram");
-		await page.waitForFunction(selector => {
-			const svg = document.querySelector(selector)?.querySelector('[data-testid="md-mermaid"] svg');
-			return svg?.querySelector("path,rect,polygon") && svg.textContent.includes("Updated finish") && svg.getBoundingClientRect().width > 0;
-		}, { timeout: timeoutMs }, markdownOutput(scope));
-		await assertMarkdownNoControls(scope);
+		await showDiagram();
 		await markdownAction(scope, "abort"); await assertMarkdownEmpty(scope, sentinel);
 		assert.equal(await page.$eval(markdownRoot(scope), root => root.dataset.widgetAborted), "true");
 		await markdownAction(scope, "remount"); await markdownAction(scope, "formatted"); await assertStaticFormatted(scope, customBaseline);

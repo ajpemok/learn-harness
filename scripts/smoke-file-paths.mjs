@@ -372,7 +372,11 @@ try {
 	fs.mkdirSync(path.join(home, "desktop-profile"), { recursive: true });
 	fs.mkdirSync(path.join(home, "desktop-profile-dev"), { recursive: true });
 	fs.writeFileSync(launcher, `const {app,session}=require('electron');\napp.setPath('home',${JSON.stringify(home)});\napp.setPath('userData',${JSON.stringify(path.join(home, "desktop-profile"))});\napp.commandLine.appendSwitch('remote-debugging-port',${JSON.stringify(String(debugPort))});\napp.commandLine.appendSwitch('disable-background-networking');\napp.commandLine.appendSwitch('disable-sync');\napp.whenReady().then(()=>session.defaultSession.webRequest.onBeforeRequest((details,cb)=>{let u;try{u=new URL(details.url)}catch{return cb({cancel:true})}cb({cancel:!(${JSON.stringify(origin)}===u.origin||(u.protocol==='ws:'&&u.host===${JSON.stringify(new URL(origin).host)})||['about:','data:','devtools:'].includes(u.protocol))});}));\nrequire(${JSON.stringify(path.join(root, "electron", "main.cjs"))});\nconsole.log('LH_FILE_PATH_PROFILE '+JSON.stringify({home:app.getPath('home'),userData:app.getPath('userData')}));\n`);
-	const electron = spawn(require("electron"), [launcher], { cwd: root, env: { ...env, LH_DEV_URL: origin }, stdio: ["ignore", "pipe", "pipe"] }); children.push(electron);
+	const electronEnv = { ...env, LH_DEV_URL: origin };
+	for (const key of ["DISPLAY", "XAUTHORITY"]) {
+		if (process.env[key] !== undefined) electronEnv[key] = process.env[key];
+	}
+	const electron = spawn(require("electron"), [launcher], { cwd: root, env: electronEnv, stdio: ["ignore", "pipe", "pipe"] }); children.push(electron);
 	const captureElectron = data => { electronLogs = (electronLogs + data).slice(-24000); }; electron.stdout.on("data", captureElectron); electron.stderr.on("data", captureElectron);
 	await startup(electron, () => electronLogs, /DevTools listening on (ws:\/\/[^\s]+)/, 45000);
 	const profile = JSON.parse(electronLogs.match(/LH_FILE_PATH_PROFILE ([^\r\n]+)/)[1]);
@@ -387,11 +391,12 @@ try {
 	const fixturePath = path.join(home, "actual OS-backed α `notes`.pdf"); fs.writeFileSync(fixturePath, "%PDF-1.7\nsynthetic offline fixture\n");
 	await desktopPage.evaluate(() => { const input = document.createElement("input"); input.type = "file"; input.id = "os-backed-fixture"; document.body.append(input); });
 	await (await desktopPage.$("#os-backed-fixture")).uploadFile(fixturePath);
-	const resolved = await desktopPage.evaluate(() => {
-		const input = document.querySelector("#os-backed-fixture");
-		return { count: input.files.length, actual: window.lh.getPathForFile(input.files[0]), virtual: window.lh.getPathForFile(new File(["virtual"], "/not/a/backing/path.pdf")) };
+	const count = await desktopPage.$eval("#os-backed-fixture", input => input.files.length);
+	assert.equal(count, 1, `Expected one OS-backed file in the Electron fixture before getPathForFile, found ${count}`);
+	const resolved = await desktopPage.$eval("#os-backed-fixture", input => {
+		return { actual: window.lh.getPathForFile(input.files[0]), virtual: window.lh.getPathForFile(new File(["virtual"], "/not/a/backing/path.pdf")) };
 	});
-	assert.equal(resolved.count, 1); assert.equal(resolved.actual, fixturePath); assert.equal(resolved.virtual, "");
+	assert.equal(resolved.actual, fixturePath); assert.equal(resolved.virtual, "");
 	await fill(desktopPage, "readthis"); await caret(desktopPage, 4);
 	const beforeDesktopDrop = posts.length;
 	assert.equal(await desktopPage.evaluate(() => {
