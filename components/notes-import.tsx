@@ -111,9 +111,9 @@ export function NotesImportControl({ importing, onImportFiles }: { importing: bo
 			<input ref={filesRef} type="file" multiple accept={IMPORT_ACCEPT} className="hidden" onChange={onChange} />
 			<input ref={folderRef} type="file" {...{ webkitdirectory: "" }} className="hidden" onChange={onChange} />
 			<Hint label="Extract Files Into the Graph" side="bottom">
-				<button type="button" onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="menu" data-testid="import-notes"
+				<button type="button" onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="menu" aria-label={importing ? "Extracting…" : "Extract Files…"} data-testid="import-notes"
 					className="flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent">
-					<WaypointsIcon className="size-3" />{importing ? "Extracting…" : "Extract Files…"}
+					<WaypointsIcon className="size-3" /><span className="narrow:hidden">{importing ? "Extracting…" : "Extract Files…"}</span>
 				</button>
 			</Hint>
 			{open && (

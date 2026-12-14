@@ -44,11 +44,12 @@ export function hintText(label: string, action?: KeyAction, binding?: string): s
 }
 
 export function Hint({ label, action, binding, side = "top", children }: HintProps) {
+	const shortcut = hintText(label, action, binding).slice(label.length)
 	return (
 		<TooltipProvider>
 			<Tooltip>
 				<TooltipTrigger asChild>{children}</TooltipTrigger>
-				<TooltipContent side={side}>{hintText(label, action, binding)}</TooltipContent>
+				<TooltipContent side={side}>{label}{shortcut && <span className="narrow:hidden">{shortcut}</span>}</TooltipContent>
 			</Tooltip>
 		</TooltipProvider>
 	)

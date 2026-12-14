@@ -24,8 +24,8 @@ export function popupAnchorRect({ getAnchorRect, anchorRef, anchorTestid }: Anch
 	return element?.getBoundingClientRect() ?? null;
 }
 
-/** Menus keep their original edge alignment and 96px minimum cap. Freeform
- * popovers clamp to the real room on both axes, including narrow windows. */
+/** Desktop menus retain their edge alignment and 96px minimum cap.
+ * Phone menus and freeform popovers fit the available space on both axes. */
 export function computePopupPlacement(rect: AnchorRect, viewport: { width: number; height: number }, contentHeight: number,
 	preferredSide: PopupSide, align: PopupAlign, freeform?: { width: number; gap?: number }): PopupPlacement {
 	const gap = freeform?.gap ?? 4;
@@ -89,11 +89,12 @@ export function useAnchoredPlacement({ root, content, anchorRef, anchorTestid, g
 			if (!force && previous && previous.width === width && previous.height === height &&
 				previous.rect.top === rect.top && previous.rect.bottom === rect.bottom && previous.rect.left === rect.left && previous.rect.right === rect.right) return;
 			previous = { rect, width, height };
+			const fit = content || win.getComputedStyle?.(doc.body).getPropertyValue?.("--lh-narrow")?.trim() === "1";
 			const p = computePopupPlacement(rect, { width, height }, element.scrollHeight,
-				preferredSide, align, content && { width: element.getBoundingClientRect().width, gap });
+				preferredSide, align, fit ? { width: element.getBoundingClientRect().width, gap } : undefined);
 			const old = committedPlacement.current;
 			if (old && old.side === p.side && old.maxHeight === p.maxHeight &&
-				Object.keys(p.style).every(key => p.style[key] === old.style[key])) return;
+				Object.keys(p.style).length === Object.keys(old.style).length && Object.keys(p.style).every(key => p.style[key] === old.style[key])) return;
 			committedPlacement.current = p;
 			setPlaced(p);
 		};
