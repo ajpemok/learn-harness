@@ -35,6 +35,28 @@ afterEach(() => {
 });
 
 describe("the settings store", () => {
+	it("shares the Antigravity switch and model slots and refuses secondary changes", async (t) => {
+		const original = process.env;
+		process.env = { ...original, LH_PROVIDER_ROLE: "primary", LH_PROVIDER_SOCKET: "fixture", LH_PROVIDER_ADMIN_SOCKET: "admin" };
+		t.after(() => { process.env = original; });
+		const put = (section: string, body: object) => PUT(new Request("http://localhost/api/settings/" + section, {
+			method: "PUT", body: JSON.stringify(body),
+		}), { params: Promise.resolve({ section }) });
+		const models = { strong: { model: { provider: "antigravity", id: "fixture" } } };
+		writeSettings({ version: 1, models });
+		assert.equal((await put("antigravity", { enabled: true })).status, 200);
+		process.env.LH_PROVIDER_ROLE = "secondary";
+		delete process.env.LH_PROVIDER_ADMIN_SOCKET;
+		fs.rmSync(SETTINGS_FILE);
+		assert.equal(readSettings()?.antigravity?.enabled, true);
+		assert.deepEqual(readSettings()?.models, models);
+		assert.equal((await put("antigravity", { enabled: false })).status, 403);
+		assert.equal((await put("models", {})).status, 403);
+		assert.equal(writeSettings({ version: 1, antigravity: { enabled: false } }).antigravity?.enabled, true);
+		assert.deepEqual(JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8")), { version: 1 });
+		assert.deepEqual(readSettings()?.models, models);
+	});
+
 	it("idle cache settings default off, with a 30 minute window and an 80,000 token idle threshold", () => {
 		const resolved = resolveSettings(null);
 		assert.deepEqual(resolved.cacheWarming, { enabled: false, windowMinutes: 30 });

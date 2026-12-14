@@ -3,7 +3,7 @@
 export type ProviderRole = "primary" | "secondary";
 
 /** Settings sections that follow the primary instance. */
-export const SHARED_PROVIDER_SECTIONS = ["models", "claudeCode", "customProvider"] as const;
+export const SHARED_PROVIDER_SECTIONS = ["models", "claudeCode", "antigravity", "customProvider"] as const;
 
 export const PROVIDERS_MANAGED_MESSAGE = "Provider settings are managed on the primary Learn Harness instance.";
 
