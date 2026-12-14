@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono, Source_Sans_3 } from "next/font/google";
+import { headers } from "next/headers";
 import { connection } from "next/server";
 import "katex/dist/katex.min.css";
 import "./globals.css";
@@ -23,7 +24,7 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-	icons: { apple: "/icons/apple-touch-icon.png" },
+	icons: { icon: { url: "/icon.svg", type: "image/svg+xml", sizes: "any" }, apple: "/icons/apple-touch-icon.png" },
 	title: "Learn Harness",
 	description: "Learn through lessons, questions and practice. Keep a knowledge graph of the material you cover.",
 };
@@ -35,10 +36,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
 	// prerendered route (settings) would bake the BUILD machine's record.
 	await connection();
 	const { appearance, theme, vars } = readThemeBoot();
+	const electron = (await headers()).get("user-agent")?.includes("Electron");
 	return (
 		<html
 			lang="en-AU"
-			className={`${theme.mode} ${ui.variable} ${prose.variable}`}
+			className={`${theme.mode} ${ui.variable} ${prose.variable}${electron ? " lh-electron" : ""}`}
 			style={vars as React.CSSProperties}
 			suppressHydrationWarning
 		>
