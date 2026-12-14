@@ -5,7 +5,7 @@ import { sessionCost as foldSessionCost } from "../src/core/prices.ts";
 import type { CallUsage, ChatRecord, TurnUsage } from "../src/core/contracts.ts";
 import type { LhMessage } from "../src/core/native-messages.ts";
 
-const MODEL = "anthropic:claude-sonnet-4-5";
+const MODEL = "anthropic:claude-sonnet-4-6";
 
 const step = (over: Partial<CallUsage> = {}): CallUsage => ({
 	inputTokens: 500, outputTokens: 100, cacheReadTokens: 0,
@@ -222,7 +222,7 @@ test("a cold first step without the one-hour split is priced only when it has no
 test("subscription and CLI cold turns are priced at API rates without changing billing totals", () => {
 	const cases = [
 		["chatgpt:gpt-5", "openai:gpt-5"],
-		["claude-code:claude-sonnet-4-5", MODEL],
+		["claude-code:claude-sonnet-4-6", MODEL],
 		["xai-subscription:grok-4.3", "xai:grok-4.3"],
 	] as const;
 	for (const [model, api] of cases) {
@@ -240,7 +240,7 @@ test("subscription and CLI cold turns are priced at API rates without changing b
 	assert.equal(plan.subscription, 2);
 	assert.deepEqual(plan.subscriptionProviders, ["ChatGPT"]);
 	assert.equal(plan.unpriced, 0);
-	const cli = stats([warm(), cold()].map((entry) => ({ ...entry, model: "claude-code:claude-sonnet-4-5" })));
+	const cli = stats([warm(), cold()].map((entry) => ({ ...entry, model: "claude-code:claude-sonnet-4-6" })));
 	assert.equal(cli.unpriced, 2);
 	assert.equal(cli.subscription, undefined);
 });

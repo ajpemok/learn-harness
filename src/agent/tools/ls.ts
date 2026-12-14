@@ -7,7 +7,9 @@ import { capOutput, formatSize, MAX_OUTPUT_BYTES, resolveSourcePath, sourceSearc
 import { resolvePolicy } from "./file-access.ts";
 
 /** List the active source folder or effective allowed roots. Check sensitive
- * locations and source boundaries before reading filesystem metadata. */
+ * locations and source boundaries before reading filesystem metadata. The
+ * optional entry limit must be a positive integer, as in the other read-only
+ * file tools. */
 
 const DEFAULT_LIMIT = 500;
 
@@ -16,7 +18,7 @@ const lsInput = Type.Object({
 		Type.String({ description: "Directory to list. Default: study-folder contents on a headless server, home contents on desktop, or effective allowed-folder paths when the optional folder restriction is enabled. Relative paths start in the study folder on headless servers and at home on desktop." }),
 	),
 	limit: Type.Optional(
-		Type.Integer({ description: "Maximum number of entries to return (default: 500)" }),
+		Type.Integer({ minimum: 1, description: "Maximum number of entries to return (default: 500)" }),
 	),
 });
 

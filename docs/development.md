@@ -52,14 +52,13 @@ Nonsecret settings are deltas in `<data root>/settings.json`; absent values reso
 | `LH_AUTH_FILE` | Keys/custom-endpoint binding; default repo-root `auth.json`, outside `data/`. |
 | Provider API-key variables | Optional, selected-provider dependent; UI names are in `src/core/auth-keys.ts`. |
 | `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `OLLAMA_API_KEY` | Optional search adapters. Without a Settings pin, the first keyed engine wins: Tavily → Brave → Exa → Firecrawl → Ollama. A pinned engine requires its own key; no silent fallback. Ollama search is hosted at ollama.com, not a local model server. Page fetching is independent; research can fetch known URLs without a search key. |
-| `DEEPGRAM_API_KEY` | Optional dictation token minting. When the resolved dictation service is Local Server, `/api/stt/token` answers 204 with no body and mints nothing. |
-| `LH_STT_URL` | Optional base address of an OpenAI-compatible transcription server, for example `http://192.168.1.10:8000/v1`. When set, Local Server is the default dictation service. A value that is not an http or https address counts as unset. Settings can override it. Dictation checks the server with `GET <address>/models` when it starts. A failed upload discards the recording and shows the error. A recording with no audio above the meter floor is not sent. `docs/headless.md` has the details. |
-| `LH_STT_MODEL` | Model name sent to that server; default `whisper-1`. Settings can override it. |
-| `LH_STT_API_KEY` | Optional bearer key, read on the server only and sent only to the `LH_STT_URL` address; a different Server Address in Settings receives no key. |
+| `DEEPGRAM_API_KEY` | Optional dictation token minting. |
 | `CHROME_PATH` | Chrome/Chromium executable fallback for demo verification; Electron's browser helper is primary. No extra Chromium is downloaded. |
 | `LH_ALLOWED_HOSTS` | Browser-only mode: extra host names the API accepts besides `localhost` and IP addresses. Comma-separated, case-insensitive, port ignored, no wildcards. |
 
 Ordinary Next development can read `.env.local`. Real environment keys take precedence over saved keys. Saved auth is restrictive-permission plaintext, not an encrypted vault. Packaged Electron sets separate data/auth locations under `userData`; it does not use the repo development profile.
+
+Ordinary key inventory reads treat an unreadable or malformed `auth.json` as having no saved keys. Saving or deleting a key refuses such a file without changing it or the live reflected keys; repair the file and retry. Only a missing file can initialize empty. Updates to valid JSON objects preserve unrelated entries, including unknown values and the custom endpoint credential binding.
 
 Provider-specific setup and limitations: [Claude Code](claude-code.md), [custom endpoints](custom-providers.md), [context/cost accounting](compaction-accounting.md).
 
@@ -128,6 +127,8 @@ Additional runtime gates have prerequisites:
 | `node scripts/smoke-web-subscriptions.mjs` | Build, no dev server running; isolated synthetic connection checks, external traffic blocked. Briefly changes/restores a source mtime to exercise reload. |
 | `node scripts/build-plugin-types.mjs` | Builds the portable type-only plugin SDK under `dist/plugin-sdk`. |
 | `node scripts/build-server.mjs` then `node scripts/smoke-server.mjs --isolated --browser` | Fresh build; assemble/verify a source-free standalone copy, installed plugin backends and browser UI. Add `--electron` for Electron's bundled Node; browser checks require local Chrome/Chromium. |
+| `node scripts/smoke-right-panel.mjs` | POSIX, local Chrome/Chromium (`CHROME_PATH` if not the default macOS path), installed unchanged-lockfile dependencies and regenerated SDKs; run `npm run plugins:build-core` and `npm --prefix plugins/ui-showcase run build` first. Starts its own loopback dev server with synthetic home/data/auth and browser profile, tests right-panel layout, tab/portal focus and navigation with no model or microphone calls, and cleans up owned processes/scratch on exit. Renderer chord checks are not proof of browser-chrome or Electron physical shortcut delivery. |
+| `node scripts/smoke-desktop-ui-preferences.mjs` | Installed unchanged-lockfile Electron and a graphical session (including Windows/Linux). Starts the real development shell with a fresh scratch profile, a minimal loopback page using the real panel state, and two different renderer origins. Verifies that a cold first open, hide and close survive immediate normal quit and relaunch without waiting for a preference acknowledgment, while an unrelated saved view stays unchanged. No learning data, external requests or packaged update checks; removes the scratch profile on exit. |
 | Other `scripts/smoke-*.mjs` | Standalone/native renderers, image workers, demo helper, compression, file paths, opening. Read each script and the [release guide](desktop-release.md) before running. |
 
 ## Server Shutdown

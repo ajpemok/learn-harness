@@ -93,8 +93,8 @@ export function PluginStandardComposer({ composer, model, thinking, dictation: d
 		<div className="overflow-hidden rounded-2xl border bg-card shadow-lg">
 			<PluginComposer {...composer} canSend={composer.canSend ?? (composer.value.trim().length > 0 || dictation.active)}
 				onSend={async () => {
-					// The dictation control shows its own failure: a rejected finish only stops the send.
-					try { await dictation.finish(); } catch { return; }
+					try { await dictation.finish(); }
+					catch { return; } // Dictation control owns the error, not plugin callback reporting.
 					await latest.current.composer.onSend();
 				}} onError={onError} />
 		</div>

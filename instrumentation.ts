@@ -4,6 +4,8 @@ export async function register() {
 	if (process.env.NEXT_RUNTIME === "nodejs") {
 		const { registerServerShutdown } = await import("./src/server/shutdown.ts");
 		registerServerShutdown();
+		// Node's 250 ms per-address default abandons slow IPv4 connects on DNS64 networks with no IPv6 route.
+		(await import("node:net")).setDefaultAutoSelectFamilyAttemptTimeout(2000);
 		const { startSharedProviders } = await import("./src/server/shared-providers.ts");
 		startSharedProviders();
 		const { initializeModelCatalog } = await import("./src/server/remote-model-catalog.ts");

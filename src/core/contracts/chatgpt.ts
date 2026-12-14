@@ -25,5 +25,5 @@ export interface ChatGPTControlBridge {
 	consent(enabled: boolean): Promise<ChatGPTStatus>;
 	/** Web only: finish the pending sign-in with the 127.0.0.1 address a remote browser ended on. */
 	callback?(url: string): Promise<ChatGPTStatus>;
-	onChange(callback: () => void): () => void;
+	onChange(callback: (notifyCatalogReaders?: boolean) => void): () => void;
 }

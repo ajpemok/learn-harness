@@ -34,9 +34,12 @@ export type KeyAction =
 	| "question-next-row"
 	| "question-prev-row"
 	| "question-pick-row"
+	| "question-pick-number"
 	| "question-submit"
 	| "open-settings"
 	| "toggle-user-thinking"
+	| "toggle-why"
+	| "toggle-agent-thinking"
 	| "toggle-question-thread";
 
 /** Where the cheat sheet groups an action (display only — dispatch is
@@ -48,6 +51,7 @@ export interface KeyActionDef {
 	/** Cheat-sheet label. */
 	label: string;
 	scope: KeyScope;
+	/** "" = unbound until the user assigns a key in Settings → Keyboard. */
 	binding: string;
 	/** The default in an ordinary browser, for a chord browsers never pass
 	 *  to a page (Ctrl/Cmd+N, T and W). Read defaults through defaultBinding. */
@@ -73,6 +77,8 @@ export const KEYBOARD_ACTIONS: readonly KeyActionDef[] = [
 	{ id: "new-session", label: "New Session", scope: "global", binding: "mod+n", browserBinding: "mod+shift+o" },
 	{ id: "rename-session", label: "Rename Session", scope: "chat", binding: "f2" },
 	{ id: "toggle-user-thinking", label: "Toggle All Your Thinking", scope: "chat", binding: "mod+t", browserBinding: "alt+t" },
+	{ id: "toggle-why", label: "Toggle all Why", scope: "chat", binding: "mod+y" },
+	{ id: "toggle-agent-thinking", label: "Toggle all agent thinking", scope: "chat", binding: "" },
 	{ id: "toggle-question-thread", label: "Question · Ask for a Nudge (Side Thread)", scope: "chat", binding: "mod+j" },
 	// Mod+F is surface-scoped: graph node search and session text Find share
 	// one action/binding. Only the currently mounted surface listens.
@@ -89,6 +95,7 @@ export const KEYBOARD_ACTIONS: readonly KeyActionDef[] = [
 	{ id: "question-next-row", label: "Question · Next Row", scope: "chat", binding: "arrowdown", displayOnly: true },
 	{ id: "question-prev-row", label: "Question · Previous Row", scope: "chat", binding: "arrowup", displayOnly: true },
 	{ id: "question-pick-row", label: "Question · Pick Row", scope: "chat", binding: "space", displayOnly: true },
+	{ id: "question-pick-number", label: "Question · select row by number", scope: "chat", binding: "1–9", displayOnly: true },
 	{ id: "question-submit", label: "Question · Submit", scope: "chat", binding: "enter", displayOnly: true },
 ];
 
@@ -147,7 +154,9 @@ export function keymapFor(overrides: KeymapOverrides): Map<string, KeyAction> {
 	const map = new Map<string, KeyAction>();
 	const dispatched = KEYBOARD_ACTIONS.filter((def) => !def.displayOnly); // display-only keys are surface-owned
 	for (const def of dispatched) {
-		if (overrides[def.id] === undefined) map.set(defaultBinding(def), def.id);
+		const binding = defaultBinding(def);
+		// An unbound default never matches an event.
+		if (overrides[def.id] === undefined && binding) map.set(binding, def.id);
 	}
 	for (const def of dispatched) {
 		const binding = overrides[def.id];
@@ -258,14 +267,23 @@ const KEY_GLYPH: Record<string, string> = {
 
 /** Format a binding for display: "mod+shift+f" → "⌘⇧F". */
 export function formatBinding(binding: string): string {
-	const parts = binding.split("+");
-	const key = parts.pop()!; // last part is always the key
+	if (!binding) return "";
 	const glyphs: string[] = [];
-	for (const part of parts) {
-		if (part === "mod") glyphs.push(MOD_GLYPH);
-		else if (part === "alt") glyphs.push(ALT_GLYPH);
-		else if (part === "shift") glyphs.push(SHIFT_GLYPH);
+	let rest = binding;
+	while (true) {
+		if (rest.startsWith("mod+") && rest.length > 4) {
+			glyphs.push(MOD_GLYPH);
+			rest = rest.slice(4);
+		} else if (rest.startsWith("alt+") && rest.length > 4) {
+			glyphs.push(ALT_GLYPH);
+			rest = rest.slice(4);
+		} else if (rest.startsWith("shift+") && rest.length > 6) {
+			glyphs.push(SHIFT_GLYPH);
+			rest = rest.slice(6);
+		} else {
+			break;
+		}
 	}
-	const keyGlyph = KEY_GLYPH[key] ?? key.toUpperCase();
+	const keyGlyph = KEY_GLYPH[rest] ?? rest.toUpperCase();
 	return glyphs.join("") + keyGlyph;
 }

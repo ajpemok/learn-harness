@@ -1,8 +1,37 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createDictationLanguageStore } from "../components/dictation-preference.ts";
-import type { DictationSettings } from "../src/core/index.ts";
-import { mergeDictationSettings, parseDictationSettingsBody } from "../src/server/settings-body.ts";
+import type { DictationSettings } from "../src/core/settings.ts";
+
+test("engine and language saves preserve the entire confirmed dictation section", async () => {
+	let section: DictationSettings = { engine: "custom", language: "en", customBaseUrl: "http://localhost:8000/v1", customModel: "speech" };
+	const store = createDictationLanguageStore(async (_url, init) => {
+		if (init?.method === "PUT") section = JSON.parse(init.body as string);
+		return Response.json({ settings: { version: 1, dictation: section } });
+	});
+	await store.getConfig();
+	assert.equal(await store.save("pl"), true);
+	assert.equal(await store.savePatch({ engine: "groq", groqModel: "whisper-large-v3" }), true);
+	assert.deepEqual(section, { engine: "groq", language: "pl", customBaseUrl: "http://localhost:8000/v1", customModel: "speech", groqModel: "whisper-large-v3" });
+	assert.equal((await store.getConfig()).engine, "groq");
+});
+
+test("a failed engine switch never records under the previous engine", async () => {
+	let fail = true;
+	const store = createDictationLanguageStore(async (_url, init) => {
+		if (init?.method === "PUT" && fail) return Response.json({}, { status: 500 });
+		return Response.json({ settings: { version: 1, dictation: init?.method === "PUT" ? JSON.parse(init.body as string) : { engine: "deepgram" } } });
+	});
+	await store.getConfig();
+	const write = store.savePatch({ engine: "parakeet" });
+	const recording = assert.rejects(store.confirmRecordingConfig(), /engine change was not confirmed/);
+	assert.equal(await write, false);
+	await recording;
+	assert.equal(store.getSnapshot().section?.engine, "deepgram");
+	fail = false;
+	assert.equal(await store.savePatch({ engine: "parakeet" }), true);
+	assert.equal((await store.getConfig()).engine, "parakeet");
+});
 
 test("all readers immediately receive the confirmed write without another GET", async () => {
 	let reads = 0;
@@ -26,7 +55,7 @@ test("all readers immediately receive the confirmed write without another GET", 
 	off();
 });
 
-test("ordinary loads and repeated recordings reuse the initial confirmed value", async () => {
+test("ordinary UI reads reuse the initial confirmed value", async () => {
 	let reads = 0;
 	const store = createDictationLanguageStore(async () => {
 		reads++;
@@ -41,6 +70,22 @@ test("ordinary loads and repeated recordings reuse the initial confirmed value",
 		unsubscribe();
 	}
 	assert.equal(reads, 1);
+});
+
+test("recording confirms the live server-selected engine and fails closed on missing metadata", async () => {
+	let selected: string | null | undefined = "deepgram";
+	const store = createDictationLanguageStore(async (_url, init) => {
+		assert.equal(init?.cache, "no-store");
+		return Response.json({ settings: { version: 1, dictation: { language: "pl" } }, dictationEngine: selected });
+	});
+	await store.load();
+	assert.equal((await store.confirmRecordingConfig())?.engine, "deepgram");
+	selected = null;
+	assert.equal(await store.confirmRecordingConfig(), null);
+	selected = "parakeet";
+	assert.equal((await store.confirmRecordingConfig())?.engine, "parakeet");
+	selected = undefined;
+	await assert.rejects(store.confirmRecordingConfig(), /Could not confirm dictation engine/);
 });
 
 test("a failed external refresh invalidates the cache until a successful retry", async () => {
@@ -109,82 +154,4 @@ test("capture also waits for a write initiated as a pending read publishes its r
 	});
 	assert.equal(await store.getLanguage(), "multi");
 	off();
-});
-
-/** A fake settings server that merges each dictation write by field, like the route. */
-function mergingServer(dictation: DictationSettings, bodies: unknown[], hold?: () => Promise<void>) {
-	let stored = dictation;
-	return async (_url: string | URL | Request, init?: RequestInit) => {
-		if (init?.method === "PUT") {
-			const body = JSON.parse(init.body as string);
-			bodies.push(body);
-			await hold?.();
-			const parsed = parseDictationSettingsBody(body);
-			assert(parsed.ok);
-			stored = mergeDictationSettings(stored, parsed.settings);
-			return Response.json({ settings: { version: 1, dictation: stored } });
-		}
-		return Response.json({ settings: { version: 1, dictation: stored }, dictationDefaults: { service: "deepgram", url: "", model: "whisper-1" } });
-	};
-}
-
-test("a refresh asked for during a save that then fails still reads the settings", async () => {
-	let service: "deepgram" | "local" = "deepgram";
-	let gets = 0;
-	let failSave: () => void = () => {};
-	const store = createDictationLanguageStore(async (_url, init) => {
-		if (init?.method === "PUT") {
-			await new Promise<void>((resolve) => { failSave = resolve; });
-			return Response.json({ error: "no" }, { status: 500 });
-		}
-		gets++;
-		return Response.json({ settings: { version: 1, dictation: { language: "en", service, url: "http://site:9000/v1" } }, dictationDefaults: { service: "deepgram", url: "", model: "whisper-1" } });
-	});
-	assert.equal((await store.getDictation()).service, "deepgram");
-	// Another tab switches the site to Local Server while this tab saves a language.
-	service = "local";
-	const saving = store.save("fr");
-	const refreshed = store.load(true);
-	await new Promise((resolve) => setImmediate(resolve));
-	failSave();
-	assert.equal(await saving, false);
-	await refreshed;
-	assert.equal(gets, 2, "the refresh reads after the failed save");
-	assert.equal((await store.getDictation()).service, "local");
-});
-
-test("a language save sends only the language, so the service, address and model survive", async () => {
-	const bodies: unknown[] = [];
-	const store = createDictationLanguageStore(mergingServer({ language: "pl", service: "local", url: "http://site:9000/v1", model: "small" }, bodies));
-	assert.deepEqual(await store.getDictation(), { language: "pl", service: "local", url: "http://site:9000/v1" });
-	assert.equal(await store.save("multi"), true);
-	assert.deepEqual(bodies, [{ language: "multi" }]);
-	assert.deepEqual(store.getSnapshot().section, { language: "multi", service: "local", url: "http://site:9000/v1", model: "small" });
-	assert.equal(await store.saveSettings({ service: null }), true);
-	assert.deepEqual(bodies.at(-1), { service: null });
-	assert.deepEqual(await store.getDictation(), { language: "multi", service: "deepgram", url: "http://site:9000/v1" }, "a cleared service falls back to the environment");
-});
-
-test("two saves started close together both apply, in order", async () => {
-	const bodies: unknown[] = [];
-	let release!: () => void;
-	const first = new Promise<void>((done) => { release = done; });
-	let held = false;
-	const store = createDictationLanguageStore(mergingServer({ language: "pl" }, bodies, () => {
-		if (held) return Promise.resolve();
-		held = true;
-		return first;
-	}));
-	await store.load();
-	const url = store.saveSettings({ url: "http://site:9000/v1" });
-	const language = store.save("fr");
-	assert.equal(store.getSnapshot().saving, true);
-	await new Promise((done) => setTimeout(done, 10));
-	assert.deepEqual(bodies, [{ url: "http://site:9000/v1" }], "the second write waits for the first");
-	release();
-	assert.deepEqual(await Promise.all([url, language]), [true, true]);
-	assert.deepEqual(bodies, [{ url: "http://site:9000/v1" }, { language: "fr" }]);
-	assert.deepEqual(store.getSnapshot().section, { language: "fr", url: "http://site:9000/v1" });
-	assert.equal(store.getSnapshot().saving, false);
-	assert.equal(await store.getLanguage(), "fr");
 });

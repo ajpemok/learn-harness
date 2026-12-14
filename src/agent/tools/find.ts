@@ -13,7 +13,7 @@ const DEFAULT_LIMIT = 1000;
 const findInput = Type.Object({
 	pattern: Type.String({ minLength: 1, description: "Glob pattern, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'; matched relative to each search root" }),
 	path: Type.Optional(Type.String({ description: "Directory to search. Default: the study folder on headless servers, home on desktop, or all effective allowed folders when the optional restriction is enabled. Relative paths start in the study folder on headless servers and at home on desktop." })),
-	limit: Type.Optional(Type.Integer({ description: "Maximum total results across all roots (default: 1000)" })),
+	limit: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum total results across all roots (default: 1000)" })),
 });
 
 export const findTool: AgentTool<typeof findInput> = {

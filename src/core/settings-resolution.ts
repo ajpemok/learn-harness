@@ -26,15 +26,16 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelRole } from "../../config.ts";
 import type { ChatSettings } from "./contracts/chat.ts";
 import type { SearchEngineId } from "./search.ts";
-import { DEFAULT_STT_MODEL, type DictationService } from "./dictation.ts";
 import {
 	BACKGROUND_MODEL_ROLES,
+	DISCLOSURE_KINDS,
 	FACTORY_SETTINGS,
 	MODEL_SLOTS,
-	normalizeBaseUrl,
 	ROLE_SLOT,
 	type AgentSettings,
+	type AppearanceSettings,
 	type BackgroundModelRole,
+	type DisclosureKind,
 	type FactorySettings,
 	type GeneralSettings,
 	type DictationSettings,
@@ -73,10 +74,15 @@ export interface EffectiveModelSpec {
 /** The concrete appearance view — same shape as the factory's. */
 export type EffectiveAppearance = FactorySettings["appearance"];
 
+export function resolveExpandByDefault(stored: AppearanceSettings["expandByDefault"]): Record<DisclosureKind, boolean> {
+	const factory = FACTORY_SETTINGS.appearance.expandByDefault;
+	return Object.fromEntries(DISCLOSURE_KINDS.map((kind) => [kind, stored?.[kind] ?? factory[kind]])) as Record<DisclosureKind, boolean>;
+}
+
 /** The concrete view: every knob resolved, no absent fields. */
 export interface EffectiveSettings {
 	general: Required<GeneralSettings>;
-	dictation: Required<Pick<DictationSettings, "language">>;
+	dictation: Required<DictationSettings>;
 	agent: {
 		workerRequestConcurrency: number;
 		models: Record<BackgroundModelRole, EffectiveModelSpec | undefined>;
@@ -184,35 +190,6 @@ export function resolveModelSpec(
 	};
 }
 
-/** The dictation service, address and model the environment sets. The
- *  server reads them from LH_STT_URL and LH_STT_MODEL; LH_STT_API_KEY is
- *  never part of them. An address that is not http or https counts as unset. */
-export interface DictationDefaults {
-	service: DictationService;
-	url: string;
-	model: string;
-}
-
-export function dictationEnvDefaults(env: Record<string, string | undefined>): DictationDefaults {
-	const url = normalizeBaseUrl(env.LH_STT_URL ?? "");
-	return { service: url ? "local" : "deepgram", url, model: env.LH_STT_MODEL?.trim() || DEFAULT_STT_MODEL };
-}
-
-export type EffectiveDictation = Required<Pick<DictationSettings, "language" | "service">> & { url: string; model: string };
-
-/** A filled-in Settings field wins; an empty one falls back to the environment. */
-export function resolveDictation(
-	section: DictationSettings | undefined,
-	defaults: DictationDefaults = dictationEnvDefaults({}),
-): EffectiveDictation {
-	return {
-		language: section?.language ?? FACTORY_SETTINGS.dictation.language,
-		service: section?.service ?? defaults.service,
-		url: section?.url ?? defaults.url,
-		model: section?.model ?? defaults.model,
-	};
-}
-
 /** Resolve the whole record. `record` may be null (first boot) — every
  *  factory-defaulted field lands on its default; MODEL fields resolve to
  *  null/undefined when unset (no factory pins exist — BYOK all the way
@@ -233,9 +210,7 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 		general: {
 			autoUpdate: record?.general?.autoUpdate ?? FACTORY_SETTINGS.general.autoUpdate,
 		},
-		dictation: {
-			language: record?.dictation?.language ?? FACTORY_SETTINGS.dictation.language,
-		},
+		dictation: { ...FACTORY_SETTINGS.dictation, ...record?.dictation },
 		agent: {
 			workerRequestConcurrency: agent.workerRequestConcurrency ?? FACTORY_SETTINGS.agent.workerRequestConcurrency,
 			models,
@@ -265,6 +240,7 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 				boldColor: md.boldColor ?? factoryMd.boldColor,
 				italicColor: md.italicColor ?? factoryMd.italicColor,
 			},
+			expandByDefault: resolveExpandByDefault(appearance.expandByDefault),
 		},
 		graph: {
 			// Wave 7 collapse (owner ruling 2026-09-23): the master switch ONLY —
