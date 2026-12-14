@@ -619,6 +619,10 @@ export class GraphCanvasRenderer {
 	private simById = new Map<string, LayoutNode>();
 	private simActive = false;
 	private dragId: string | null = null;
+	private compactLabels = false;
+	private holdTimer: ReturnType<typeof setTimeout> | null = null;
+	private held = false;
+
 	private dragOrigin: Pt | null = null;
 	private simMoved = false; // any real movement since the last commit
 	private commitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -714,6 +718,7 @@ export class GraphCanvasRenderer {
 		canvas.addEventListener("pointermove", this.onPointerMove);
 		canvas.addEventListener("pointerdown", this.onPointerDown);
 		canvas.addEventListener("pointerup", this.onPointerUp);
+		canvas.addEventListener("pointercancel", this.cancelPress);
 		canvas.addEventListener("pointerleave", this.onPointerLeave);
 		// Right-click → the caller's context menu (node interlude). Always
 		// preventDefault: the native menu on a full-bleed custom canvas is
@@ -797,6 +802,7 @@ export class GraphCanvasRenderer {
 			clearTimeout(this.commitTimer);
 			this.commitTimer = null;
 		}
+		this.clearHold();
 		this.simActive = false;
 		this.dragId = null;
 		this.simMoved = false;
@@ -926,6 +932,7 @@ export class GraphCanvasRenderer {
 		if (this.frameId !== null) cancelAnimationFrame(this.frameId);
 		if (this.commitTimer) clearTimeout(this.commitTimer);
 		this.sim = null;
+		this.clearHold();
 		this.simActive = false;
 		this.dragId = null;
 		this.resizeObserver.disconnect();
@@ -934,6 +941,7 @@ export class GraphCanvasRenderer {
 		this.canvas.removeEventListener("pointermove", this.onPointerMove);
 		this.canvas.removeEventListener("pointerdown", this.onPointerDown);
 		this.canvas.removeEventListener("pointerup", this.onPointerUp);
+		this.canvas.removeEventListener("pointercancel", this.cancelPress);
 		this.canvas.removeEventListener("pointerleave", this.onPointerLeave);
 		this.canvas.removeEventListener("contextmenu", this.onContextMenu);
 		this.canvas.style.cursor = "";
@@ -965,6 +973,7 @@ export class GraphCanvasRenderer {
 					this.dragOrigin !== null &&
 					Math.hypot(pos.x - this.dragOrigin.x, pos.y - this.dragOrigin.y) > CLICK_SLOP;
 				if (moved) {
+					this.clearHold();
 					// First real movement: reheat and glue the node to the cursor.
 					if (this.commitTimer) {
 						clearTimeout(this.commitTimer);
@@ -991,6 +1000,11 @@ export class GraphCanvasRenderer {
 		// the right-pointerup must never read as a click (the detail card
 		// used to open under the menu).
 		if (e.button !== 0) return;
+		this.held = false;
+		if (e.pointerType === "touch" && e.isPrimary === false) {
+			this.cancelPress();
+			return;
+		}
 		const pos = this.eventPos(e);
 		const node = this.pickAt(pos.x, pos.y);
 		if (node && this.sim) {
@@ -1007,6 +1021,13 @@ export class GraphCanvasRenderer {
 			}
 			this.dragId = node.id;
 			this.dragOrigin = pos;
+			if (e.pointerType === "touch" && !navigator.userAgent.includes("Electron")) {
+				this.holdTimer = setTimeout(() => {
+					this.held = true;
+					this.cancelPress();
+					this.callbacks.onContext(node.id, pos);
+				}, 500);
+			}
 			const n = this.simById.get(node.id);
 			if (n) {
 				n.fx = n.x;
@@ -1020,31 +1041,37 @@ export class GraphCanvasRenderer {
 		this.zoomTarget = null; // a pan takes over — cancel any zoom glide
 	};
 
+	private clearHold() {
+		if (this.holdTimer !== null) clearTimeout(this.holdTimer);
+		this.holdTimer = null;
+	}
+
+	private cancelPress = () => {
+		this.clearHold();
+		this.downPos = null;
+		if (this.dragId) this.releaseNode();
+	};
+
+	private releaseNode() {
+		const node = this.dragId && this.simById.get(this.dragId);
+		if (node) { node.fx = null; node.fy = null; }
+		this.dragId = null;
+		this.dragOrigin = null;
+		this.canvas.style.cursor = "";
+		if (this.simActive) {
+			this.sim?.alphaTarget(0);
+			this.markDirty();
+		}
+	}
+
 	private onPointerUp = (e: PointerEvent) => {
+		this.clearHold();
 		if (e.button !== 0) return; // right-click is context-menu territory
 		// Node press ending: click (no slop) → select; drag → release-and-relax.
 		if (this.dragId) {
 			const id = this.dragId;
-			this.dragId = null;
-			this.dragOrigin = null;
-			try {
-				this.canvas.releasePointerCapture(e.pointerId);
-			} catch {
-				/* already released */
-			}
-			this.canvas.style.cursor = "";
-			const n = this.simById.get(id);
-			if (n) {
-				n.fx = null;
-				n.fy = null;
-			}
-			if (this.simActive) {
-				// Real drag: the sim anneals to the new rest state; advanceSim
-				// detects the settle and schedules the commit.
-				this.sim?.alphaTarget(0);
-				this.markDirty();
-			} else {
-				// Never heated: a plain click on the node.
+			this.releaseNode();
+			if (!this.simActive) {
 				this.callbacks.onSelect(id, this.eventPos(e));
 			}
 			return;
@@ -1063,6 +1090,8 @@ export class GraphCanvasRenderer {
 	 *  the caller (empty stage = null — the caller closes any open menu). */
 	private onContextMenu = (e: MouseEvent) => {
 		e.preventDefault();
+		// Android can also emit contextmenu before or after the hold timer.
+		if ((e as PointerEvent).pointerType === "touch" && (this.held || this.holdTimer !== null)) return;
 		const pos = this.eventPos(e);
 		const node = this.pickAt(pos.x, pos.y);
 		this.callbacks.onContext(node?.id ?? null, pos);
@@ -1229,6 +1258,7 @@ export class GraphCanvasRenderer {
 	/** Resize the backing store to the CSS box × devicePixelRatio; all
 	 *  drawing then happens in CSS pixels through the DPR transform. */
 	private syncSize(): void {
+		this.compactLabels = window.getComputedStyle?.(this.canvas).getPropertyValue?.("--lh-drawer")?.trim() === "1";
 		const w = this.canvas.clientWidth;
 		const h = this.canvas.clientHeight;
 		const dpr = window.devicePixelRatio || 1;
@@ -1752,12 +1782,33 @@ export class GraphCanvasRenderer {
 			// Screen px ÷ k = world units — the lines stay evenly spaced
 			// at a constant on-screen pitch at any zoom.
 			const lineH = (settings.clusterLabelSize * REGION_LABEL_LINE_HEIGHT) / k;
+			const occupied: { x: number; y: number; halfWidth: number; halfHeight: number }[] = [];
 			for (const rm of this.regionMeta) {
 				if (!rm.lines) continue;
 				ctx.fillStyle = `hsla(${rm.hue}, 55%, ${data.colors.clusterLightness.label}%, 0.85)`;
+				let x = rm.cx, y = rm.cy;
+				if (this.compactLabels) {
+					// The graph fits on the cover screen, but its labels keep
+					// their screen size. Use the nearest clear line at each centre.
+					if (x * k + tx < 0 || x * k + tx > w || y * k + ty < 0 || y * k + ty > h) continue;
+					const halfWidth = Math.max(...rm.lines.map(line => ctx.measureText(line).width)) / 2 + 4 / k;
+					const halfHeight = rm.lines.length * lineH / 2;
+					x = Math.max(halfWidth - tx / k, Math.min(x, (w - tx) / k - halfWidth));
+					const neighbours = occupied.filter(other => Math.abs(other.x - x) < other.halfWidth + halfWidth);
+					let placed = false;
+					for (let step = 0; step * lineH <= 2 * h / k; step++) {
+						y = rm.cy + (step % 2 ? -1 : 1) * Math.ceil(step / 2) * lineH;
+						if ((y - halfHeight) * k + ty < 0 || (y + halfHeight) * k + ty > h) continue;
+						if (neighbours.some(other => Math.abs(other.y - y) < other.halfHeight + halfHeight)) continue;
+						placed = true;
+						break;
+					}
+					if (!placed) continue;
+					occupied.push({ x, y, halfWidth, halfHeight });
+				}
 				const firstOffset = (-(rm.lines.length - 1) / 2) * lineH;
 				for (let i = 0; i < rm.lines.length; i++) {
-					ctx.fillText(rm.lines[i]!, rm.cx, rm.cy + firstOffset + i * lineH);
+					ctx.fillText(rm.lines[i]!, x, y + firstOffset + i * lineH);
 				}
 			}
 			ctx.restore();
