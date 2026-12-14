@@ -15,6 +15,7 @@ export type SelectionDismissReason = "interaction" | "cancel";
 const EDGE = 8;
 const MULTI_CLICK_SETTLE_MS = 500;
 const SCROLL_SETTLE_MS = 150;
+const TOUCH_SETTLE_MS = 180;
 
 export function resolveSelectionActionPosition({ bounds, selectionRect, pointer, viewport }: {
 	bounds: RectLike;
@@ -55,6 +56,7 @@ export function observeSelectionActions({ element, getActionElement, restoreAfte
 	const view = element.ownerDocument.defaultView!;
 	const document = element.ownerDocument;
 	let pointerDown = false;
+	let touch = false;
 	let gesture = false;
 	let shown = false;
 	let timer: number | undefined;
@@ -94,6 +96,7 @@ export function observeSelectionActions({ element, getActionElement, restoreAfte
 	const pointerDownCapture = (event: PointerEvent) => {
 		if (onAction(event.target)) { clearPending(); clearScroll(); return; }
 		if (shown || timer !== undefined || frame !== undefined || scrollTimer !== undefined) dismiss("interaction");
+		touch = (event.pointerType === "touch" || event.pointerType === "pen") && !view.navigator?.userAgent?.includes("Electron");
 		pointerDown = true;
 		const target = event.target as Element | null;
 		gesture = event.button === 0 && !event.defaultPrevented && element.contains(target) && !target?.closest("button, [role=button]");
@@ -107,9 +110,22 @@ export function observeSelectionActions({ element, getActionElement, restoreAfte
 	// The toolbar owns Escape admission (the interaction controller has
 	// captured its original owner before this listener). Don't dismiss here
 	// before it can claim the same event.
-	const keyDown = () => { pointerDown = false; };
+	const keyDown = () => { pointerDown = touch = false; };
 	const cancel = () => { if (shown || timer !== undefined || frame !== undefined || scrollTimer !== undefined) dismiss("cancel"); };
-	const contextMenu = () => dismiss("interaction");
+	// Android may hand a long press to the selection handles with
+	// pointercancel. Neither that gesture nor pointerup requires a mouseup.
+	const finishTouch = () => {
+		if (!touch) return;
+		pointerDown = false;
+		if (gesture) schedule(TOUCH_SETTLE_MS, null);
+		gesture = false;
+	};
+	const pointerCancel = () => {
+		if (touch) return finishTouch();
+		pointerDown = gesture = false;
+		cancel();
+	};
+	const contextMenu = () => { if (!touch) dismiss("interaction"); };
 	const focusIn = (event: FocusEvent) => { if (shown && !onAction(event.target)) dismiss("interaction"); };
 	const scroll = () => {
 		if (pointerDown) return; // autoscroll while dragging keeps the gesture
@@ -120,30 +136,33 @@ export function observeSelectionActions({ element, getActionElement, restoreAfte
 	};
 
 	document.addEventListener("pointerdown", pointerDownCapture, true);
+	document.addEventListener("pointerup", finishTouch, true);
 	document.addEventListener("mouseup", mouseUp, true);
 	document.addEventListener("keydown", keyDown, true);
 	document.addEventListener("focusin", focusIn, true);
 	element.addEventListener("contextmenu", contextMenu);
 	element.addEventListener("scroll", scroll, true);
-	view.addEventListener("pointercancel", cancel);
+	view.addEventListener("pointercancel", pointerCancel);
 	view.addEventListener("blur", cancel);
 	view.addEventListener("resize", cancel);
 
 	return {
 		selectionChanged() {
 			if (pointerDown) { if (shown) dismiss("cancel"); return; }
-			if (timer === undefined && frame === undefined) schedule(0, null);
+			if (touch) schedule(TOUCH_SETTLE_MS, null);
+			else if (timer === undefined && frame === undefined) schedule(0, null);
 		},
 		cancel() { clearPending(); clearScroll(); shown = false; },
 		dispose() {
 			clearPending(); clearScroll();
 			document.removeEventListener("pointerdown", pointerDownCapture, true);
+			document.removeEventListener("pointerup", finishTouch, true);
 			document.removeEventListener("mouseup", mouseUp, true);
 			document.removeEventListener("keydown", keyDown, true);
 			document.removeEventListener("focusin", focusIn, true);
 			element.removeEventListener("contextmenu", contextMenu);
 			element.removeEventListener("scroll", scroll, true);
-			view.removeEventListener("pointercancel", cancel);
+			view.removeEventListener("pointercancel", pointerCancel);
 			view.removeEventListener("blur", cancel);
 			view.removeEventListener("resize", cancel);
 		},
