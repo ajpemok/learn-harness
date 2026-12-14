@@ -1,4 +1,5 @@
 import type { PluginQuestionEditorKey } from "../src/core/index.ts";
+import { fieldEnterSubmits } from "./field-enter";
 import { rightPanelOrigin } from "./right-panel-state";
 
 // Private host seam, deliberately not a public keyboard/field-scope SDK.
@@ -38,7 +39,7 @@ export function capturePluginQuestionKey(event: KeyboardEvent): void {
 		return;
 	}
 	if (event.metaKey || event.ctrlKey || event.altKey || (event.shiftKey && (event.key === "Tab" || event.key === "Escape"))) return;
-	const key = event.key === "Enter" && event.shiftKey ? "Shift+Enter" : event.key;
+	const key = event.key === "Enter" && !fieldEnterSubmits(event) ? "Shift+Enter" : event.key;
 	if (key !== "Tab" && key !== "Enter" && key !== "Shift+Enter" && key !== "Escape") return;
 	if (current.key(key) === "handled") { claim(); return; }
 	if (key === "Tab" || key === "Escape") { claim(); current.cycle(key); }
