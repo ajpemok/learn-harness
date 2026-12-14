@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { antigravityShutdown } from "./shutdown.ts";
 import { tmpdir } from "node:os";
 import { externalCliEnv } from "../../core/auth-env.ts";
 import { parseAntigravityVersion } from "../../core/antigravity-version.ts";
@@ -11,6 +12,7 @@ export type ReadAntigravityVersion = (binary: string) => Promise<string>;
 export const readAntigravityVersion: ReadAntigravityVersion = (binary) => new Promise((resolve, reject) => {
 	execFile(binary, ["--version"], {
 		cwd: tmpdir(),
+		signal: antigravityShutdown,
 		env: { ...externalCliEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
 		windowsHide: true,
 		timeout: 5_000,

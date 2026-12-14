@@ -1,4 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { antigravityShutdown } from "./shutdown.ts";
 import { createInterface } from "node:readline";
 import { agyDiagnostic, agyDiagnosticEnabled } from "./diagnostics.ts";
 
@@ -56,6 +57,17 @@ export class AcpClient {
 		this.rl.on("close", () => this.handleClose(new Error("agy acp output closed")));
 		// Drain stderr; native sign-in diagnostics may contain authorization URLs.
 		child.stderr.resume();
+		// Next can exit before the normal retirement deadline. Stop the owned
+		// process group now, including workers that ignore SIGTERM.
+		const shutdown = () => {
+			this.close();
+			this.signalProcess("SIGKILL");
+		};
+		if (antigravityShutdown.aborted) shutdown();
+		else {
+			antigravityShutdown.addEventListener("abort", shutdown, { once: true });
+			void this.exitedPromise.then(() => antigravityShutdown.removeEventListener("abort", shutdown));
+		}
 		child.on("error", (error) => this.handleClose(error));
 		child.stdin.on("error", (error) => this.handleClose(error));
 		child.stdout.on("error", (error) => this.handleClose(error));

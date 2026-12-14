@@ -1,6 +1,7 @@
 /** Native inference lives in a disposable child, never in the server process. */
 import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import path from "node:path";
+import { onServerShutdown, serverIsShuttingDown } from "../shutdown.ts";
 import { LOCAL_STT_MAX_BYTES } from "../../core/local-stt.ts";
 
 export const LOCAL_STT_IDLE_MS = 5 * 60_000;
@@ -77,6 +78,10 @@ export function createLocalTranscriber(options: LocalTranscriberOptions = {}) {
 		});
 		let close!: () => void;
 		const current: Worker = { proc, stopping: false, closed: new Promise<void>((resolve) => { close = resolve; }) };
+		const detach = onServerShutdown(() => {
+			clearIdle();
+			terminate(current, new Error("On-device dictation stopped"));
+		});
 		proc.on("message", (message: Reply) => {
 			const waiter = current.pending;
 			if (current.stopping || !waiter || message?.id !== waiter.id) return;
@@ -93,6 +98,7 @@ export function createLocalTranscriber(options: LocalTranscriberOptions = {}) {
 		});
 		// close also fires after failed spawn, when there is no exit event.
 		proc.once("close", () => {
+			detach();
 			current.stopping = true;
 			current.pending?.reject(new Error(LOCAL_STT_CRASHED));
 			current.pending = undefined;
@@ -106,7 +112,7 @@ export function createLocalTranscriber(options: LocalTranscriberOptions = {}) {
 	async function run(dir: string, pcm: Uint8Array, signal: AbortSignal): Promise<string> {
 		if (worker?.stopping) await waitForClose(worker, signal);
 		signal.throwIfAborted();
-		if (stopping) throw new Error("On-device dictation is stopping");
+		if (stopping || serverIsShuttingDown()) throw new Error("On-device dictation is stopping");
 		const current = worker ?? start();
 		const id = nextId++;
 		const abort = () => terminate(current, new Error("On-device transcription cancelled or timed out"));

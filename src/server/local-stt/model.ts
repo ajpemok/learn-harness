@@ -1,4 +1,5 @@
 /** Managed Parakeet model, adapted from PR #905 (and its downloader from #478). */
+import { onServerShutdown, serverIsShuttingDown } from "../shutdown.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -141,16 +142,18 @@ export function createLocalSttModel(options: LocalSttModelOptions) {
 	}
 
 	function download(): Promise<void> {
+		if (serverIsShuttingDown()) return Promise.reject(new Error(DOWNLOAD_CANCELLED));
 		if (active) return active.promise;
 		if (installed()) return Promise.resolve();
 		lastError = undefined;
 		const current: ActiveDownload = { receivedBytes: 0, controller: new AbortController(), promise: Promise.resolve() };
+		const detach = onServerShutdown(() => current.controller.abort(new Error(DOWNLOAD_CANCELLED)));
 		current.promise = run(current).catch((error: unknown) => {
 			const reason = current.controller.signal.aborted ? current.controller.signal.reason : error;
 			const message = reason instanceof Error ? reason.message : "Download failed";
 			if (message !== DOWNLOAD_CANCELLED) lastError = message.slice(0, 300);
 			throw new Error(message);
-		}).finally(() => { active = null; });
+		}).finally(() => { detach(); active = null; });
 		active = current;
 		return current.promise;
 	}

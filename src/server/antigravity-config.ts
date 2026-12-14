@@ -1,3 +1,4 @@
+import { onServerShutdown, serverIsShuttingDown } from "./shutdown.ts";
 import { getAntigravityBinary } from "../agent/antigravity/binary.ts";
 import { AntigravityCatalogRetirementError, antigravityModels, probeAntigravityModels, setAntigravityModels, setAntigravityRuntimeAdmission } from "../agent/antigravity/catalog.ts";
 import { inspectAntigravityInstallation } from "../agent/antigravity/installation.ts";
@@ -58,7 +59,7 @@ const DISCOVERY_ERROR = "Could not discover Antigravity models. Check that the i
  * model list and a sanitized installation/discovery status. */
 export async function refreshAntigravityCatalog({ force = false }: { force?: boolean } = {}): Promise<AntigravityStatus> {
 	const base = { minimumVersion: ANTIGRAVITY_MINIMUM_VERSION, version: null };
-	if (!antigravityEnabled()) {
+	if (serverIsShuttingDown() || !antigravityEnabled()) {
 		clearCache();
 		return { ...base, state: "version-unchecked" };
 	}
@@ -78,6 +79,7 @@ export async function refreshAntigravityCatalog({ force = false }: { force?: boo
 	const target = cache;
 	const controller = new AbortController();
 	target.controller = controller;
+	const detach = onServerShutdown(() => controller.abort());
 	target.inflight = (async (): Promise<AntigravityStatus> => {
 		initAuthEnv();
 		let status = await inspectAntigravityInstallation(() => binary);
@@ -93,7 +95,7 @@ export async function refreshAntigravityCatalog({ force = false }: { force?: boo
 		}
 		// A disabled or changed installation must not publish a late result.
 		if (stateGlobal[STATE_KEY] === target) {
-			if (!antigravityEnabled() || binary !== getAntigravityBinary()) clearCache();
+			if (controller.signal.aborted || !antigravityEnabled() || binary !== getAntigravityBinary()) clearCache();
 			else {
 				setAntigravityModels(models);
 				target.status = status;
@@ -102,6 +104,7 @@ export async function refreshAntigravityCatalog({ force = false }: { force?: boo
 		}
 		return status;
 	})().finally(() => {
+		detach();
 		delete target.inflight;
 		delete target.controller;
 	});

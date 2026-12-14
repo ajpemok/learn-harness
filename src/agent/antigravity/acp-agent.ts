@@ -23,6 +23,7 @@ import { antigravityRuntimeAllowed } from "./catalog.ts";
 import { AntigravityError } from "./constants.ts";
 import { assertAntigravityRuntime } from "./installation.ts";
 import { ACP_MCP_SERVER_NAME, createDirectMcpServer, type DirectMcpServer } from "./mcp-server.ts";
+import { antigravityShutdown } from "./shutdown.ts";
 import { selectAntigravityModel } from "./model-selection.ts";
 import { ensureNonEmptyAcpPrompt, hasAcpPromptContent, toAcpPromptBlocks } from "./transcript.ts";
 import { agyDiagnostic, agyDiagnosticEnabled, createAgyActionDiagnostics } from "./diagnostics.ts";
@@ -1097,11 +1098,15 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 
 	function start(input: AgentMessage[] = []): Promise<void> {
 		if (active) return Promise.reject(new Error("Agent is already running"));
+		if (antigravityShutdown.aborted) return Promise.reject(new Error("Server is shutting down"));
 		const controller = new AbortController();
 		const currentRun = { controller, done: Promise.resolve(), steer: () => {} };
 		active = currentRun;
 		errorMessage = undefined;
+		const abort = () => controller.abort();
+		antigravityShutdown.addEventListener("abort", abort, { once: true });
 		currentRun.done = Promise.resolve().then(() => run(input, controller.signal, callback => { currentRun.steer = callback; })).finally(() => {
+			antigravityShutdown.removeEventListener("abort", abort);
 			active = undefined;
 			streamingMessage = undefined;
 			pendingToolCalls.clear();

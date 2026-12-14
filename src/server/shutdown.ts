@@ -1,3 +1,5 @@
+import { stopAntigravity } from "../agent/antigravity/shutdown.ts";
+
 interface ShutdownState {
 	draining: boolean;
 	cleanup: Set<() => void>;
@@ -24,7 +26,9 @@ function state(): ShutdownState {
 }
 
 /** Initialise before requests arrive, including a route's first lazy import. */
-export function registerServerShutdown(): void { state(); }
+export function registerServerShutdown(): void {
+	onServerShutdown(stopAntigravity);
+}
 
 export function serverIsShuttingDown(): boolean { return state().draining; }
 
