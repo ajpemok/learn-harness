@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { GET as health } from "../app/api/health/route.ts";
 import { subscriptionRequestOrigin, subscriptionControlsResponse } from "../src/server/web-subscription-http.ts";
 import { apiRequestRefusal } from "../src/server/desktop-access.ts";
 import { createPluginDocumentRoute } from "../src/server/plugin-transport.ts";
+
+test("health returns only uncached liveness", async () => {
+	const response = health();
+	assert.equal(response.status, 200);
+	assert.equal(response.headers.get("cache-control"), "no-store");
+	assert.deepEqual(await response.json(), { status: "ok" });
+});
 
 test("an explicit HTTPS origin supports TLS termination and rejects foreign hosts or origins", async () => {
 	const previous = process.env.LH_PUBLIC_ORIGIN;

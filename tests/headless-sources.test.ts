@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { resolveSourcePath } from "../src/agent/tools/fs-shared.ts";
+import { checkLearnerImage, loadLearnerImage } from "../src/agent/tools/learner-image.ts";
 import { readTool } from "../src/agent/tools/read.ts";
 import { lsTool } from "../src/agent/tools/ls.ts";
 import { findTool } from "../src/agent/tools/find.ts";
@@ -35,6 +36,10 @@ test("server study files cannot escape through absolute paths, traversal or syml
 		await fs.symlink(scratch, path.join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
 		assert.throws(() => resolveSourcePath("escape/auth.json"), /study folder/);
 		assert.throws(() => resolveSourcePath("escape"), /study folder/);
+		for (const outside of [secret, "../auth.json", "escape/auth.json"]) {
+			await assert.rejects(checkLearnerImage(outside), /study folder/);
+			await assert.rejects(loadLearnerImage(outside), /study folder/);
+		}
 		if (process.platform !== "win32") {
 			await fs.symlink(secret, path.join(root, "secret.txt"));
 			assert.throws(() => resolveSourcePath("secret.txt"), /study folder/);
