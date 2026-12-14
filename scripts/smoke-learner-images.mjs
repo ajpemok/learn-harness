@@ -154,8 +154,8 @@ try {
 			assert.ok(r > 200 && g < 90 && b < 90, 'red annotation remains aligned');
 		}
 	}
-	assert.equal(await page.$$eval('[data-testid="visual-card"] [aria-label="Invert figure brightness"]', nodes => nodes.length), 1);
-	assert.equal(await page.$$eval('[data-testid="image-card"] [aria-label="Invert figure brightness"]', nodes => nodes.length), 0);
+	assert.equal(await page.$$eval('[data-testid="visual-card"] [aria-label="Invert Figure Brightness"]', nodes => nodes.length), 1);
+	assert.equal(await page.$$eval('[data-testid="image-card"] [aria-label="Invert Figure Brightness"]', nodes => nodes.length), 0);
 	await page.evaluate(() => { window.savedBlobs = []; const original = URL.createObjectURL; URL.createObjectURL = blob => { window.savedBlobs.push(blob); return original(blob); }; });
 	await page.$eval('[data-testid="image-download"]', button => button.click());
 	assert.equal(await page.evaluate(async () => btoa(String.fromCharCode(...new Uint8Array(await window.savedBlobs[0].arrayBuffer())))), image.data);
@@ -186,7 +186,7 @@ try {
 			return image?.naturalWidth === 600 && image.naturalHeight === 1600;
 		});
 		assert.equal(await page.$eval('[data-testid="mermaid-overlay"] img', image => getComputedStyle(image).maxHeight), 'none', 'fullscreen has no inline cap');
-		await page.$eval('[data-testid="mermaid-overlay"] [aria-label="Zoom in"]', button => button.click());
+		await page.$eval('[data-testid="mermaid-overlay"] [aria-label="Zoom In"]', button => button.click());
 		await page.waitForFunction(() => document.querySelector('[data-testid="mermaid-overlay"] img').getBoundingClientRect().height > innerHeight * 0.6);
 		await page.locator('[data-testid="mermaid-overlay-close"]').click();
 	}
@@ -216,7 +216,7 @@ try {
 			const backing = media.closest('div[data-lh-overlay-chart].bg-white');
 			return { edges: ['top','right','bottom','left'].every(edge => Math.abs(outer[edge] - v[edge]) < 0.5),
 				fit: inside(r) && r.top > v.top && r.bottom < v.bottom && r.left > v.left && r.right < v.right,
-				name: frame.getAttribute('aria-label') === (label === 'image' ? 'Image focus' : 'Diagram focus'),
+				name: frame.getAttribute('aria-label') === (label === 'image' ? 'Image Focus' : 'Diagram Focus'),
 				headerless: !frame.textContent.includes('from this lesson'), unboxed: getComputedStyle(canvas).borderWidth === '0px',
 				controls: buttons.length === 4 && buttons.every(button => {
 					const b = button.getBoundingClientRect();
@@ -235,10 +235,10 @@ try {
 		return [a, e, f];
 	});
 	const floor = await transform();
-	const fit = `${overlay} [aria-label="Fit diagram to view"]`;
+	const fit = `${overlay} [aria-label="Fit Diagram to View"]`;
 	const wheelPoints = await page.$eval(viewport, (canvas, hint) => {
 		const points = [canvas.parentElement.querySelector('[data-page-surface-corner-close]'),
-			[...canvas.querySelectorAll('span')].find(node => node.textContent === hint), canvas.querySelector('[aria-label="Fit diagram to view"]')];
+			[...canvas.querySelectorAll('span')].find(node => node.textContent === hint), canvas.querySelector('[aria-label="Fit Diagram to View"]')];
 		const v = canvas.getBoundingClientRect();
 		return points.map(node => {
 			const r = node.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
@@ -286,7 +286,7 @@ try {
 		const panel = '[data-right-panel]:not([hidden])';
 		const show = '[aria-label="Show right panel"]:not([hidden])';
 		const nativeSide = '[data-testid="side-conversation-button"]';
-		const invert = '[aria-label="Invert figure brightness"]';
+		const invert = '[aria-label="Invert Figure Brightness"]';
 		const ordinaryFigure = `[data-testid="visual-card"]:has(${invert})`;
 		for (const [mode, theme] of [['dark', 'default'], ['light', 'ivory']]) {
 			assert.equal(await page.evaluate(async theme => (await fetch('/api/settings/appearance', {

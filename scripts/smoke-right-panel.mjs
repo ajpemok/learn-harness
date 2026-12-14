@@ -204,7 +204,7 @@ try {
 		assert.ok(result.ok, `${selector} has its own reachable corner slot: ${JSON.stringify(result)}`);
 	};
 	const planFrame = '[data-testid="plan-popup"]', planCanvas = `${planFrame} [data-plan-viewport]`, planClose = '[data-testid="plan-popup-close"]';
-	const planSvg = `${planCanvas} svg[aria-label="Plan diagram"]`;
+	const planSvg = `${planCanvas} svg[aria-label="Plan Diagram"]`;
 	const planTransform = () => page.$eval(planSvg, svg => {
 		const { a, e, f } = new DOMMatrix(getComputedStyle(svg.parentElement).transform);
 		return [a, e, f];
@@ -220,7 +220,7 @@ try {
 		}, {}, planSvg);
 		const result = await page.$eval(planFrame, frame => {
 			const canvas = frame.querySelector('[data-plan-viewport]'), style = getComputedStyle(canvas);
-			const svg = canvas.querySelector('svg[aria-label="Plan diagram"]'), ink = svg.getBoundingClientRect(), area = canvas.getBoundingClientRect();
+			const svg = canvas.querySelector('svg[aria-label="Plan Diagram"]'), ink = svg.getBoundingClientRect(), area = canvas.getBoundingClientRect();
 			const outer = frame.getBoundingClientRect();
 			const hint = [...frame.querySelectorAll('span')].find(span => span.textContent === 'Drag to pan · scroll to zoom');
 			const buttons = [...frame.querySelectorAll('button')];
@@ -231,7 +231,7 @@ try {
 			return { fit, ink: ink.toJSON(), canvas: area.toJSON(), frame: outer.toJSON(),
 				unboxed: style.borderWidth === '0px' && style.borderRadius === '0px',
 				edgeToEdge: ['left', 'top', 'right', 'bottom'].every(edge => Math.abs(area[edge] - outer[edge]) < 0.5),
-				named: frame.getAttribute('role') === 'region' && frame.getAttribute('aria-label') === 'The full plan',
+				named: frame.getAttribute('role') === 'region' && frame.getAttribute('aria-label') === 'The Full Plan',
 				headerless: !frame.textContent.includes('live — statuses derive from your check outcomes') && ![...frame.querySelectorAll('span,h1,h2,h3')].some(node => node.textContent === 'The plan'),
 				controlsHit: buttons.length === 4 && buttons.every(button => {
 					const r = button.getBoundingClientRect();
@@ -261,7 +261,7 @@ try {
 		const panned = await planTransform(); assert.ok(panned[1] > zoomed[1] + 20 && panned[2] > zoomed[2] + 20, 'drag pans without dismissing Plan');
 		await page.mouse.wheel({ deltaY: -200 }); await delay(250);
 		assert.ok((await planTransform())[0] > panned[0], 'wheel zoom remains live');
-		await click(`${planFrame} [aria-label="Zoom out"]`); await delay(250);
+		await click(`${planFrame} [aria-label="Zoom Out"]`); await delay(250);
 		const beforeControlWheel = await planTransform();
 		await page.hover(fit); await page.mouse.wheel({ deltaY: -120 }); await delay(250);
 		assert.ok((await planTransform())[0] > beforeControlWheel[0], 'wheel zoom is also retained over the controls');

@@ -19,6 +19,7 @@ import {
 	createFauxCore,
 	createProvider,
 	fauxAssistantMessage,
+	fauxThinking,
 	fauxText,
 	normalizeContext,
 	type Api,
@@ -1335,6 +1336,22 @@ describe("chat-handler wiring", () => {
 			piModels().setProvider(builtin);
 		}
 	}
+
+	it("a cached thinking-only reply saved as an error never schedules warming", async () => {
+		await handlerChat("cached thinking", async (chat) => {
+			faux.setResponses([fauxAssistantMessage([fauxThinking("No visible reply")], { stopReason: "length" })]);
+			const response = await handleChatInput(chat.id, { type: "text", text: "offline" }, options => createTeacherAgent(undefined, options));
+			assert.equal(response.status, 200);
+			const handle = runningTurn(chat.id);
+			if (handle) await new Response(handle.subscribe()).text();
+			const failed = chatStore.getChat(chat.id)!.messages.at(-1);
+			assert.equal(failed?.role, "assistant");
+			assert.equal(failed.stopReason, "error");
+			assert.ok(failed.usage.cacheRead + failed.usage.cacheWrite >= 9 * Math.max(1, failed.usage.input));
+			assert.equal(lastRequestOf(chat.id), undefined);
+			assert.equal(cacheIdlePending(chat.id), false);
+		});
+	});
 
 	it("with the three cache switches off, a turn captures nothing, sets no idle timer and makes no extra credential lookup", async () => {
 		const stored = () => (globalThis as { __lhLastRequest?: Map<string, unknown> }).__lhLastRequest;

@@ -853,10 +853,7 @@ async function admitChatInput(
 	const cacheCapture = effective.compaction.prefixSummary || effective.cacheWarming.enabled || effective.compaction.idleCompaction;
 	if (!cacheCapture) clearLastRequest(chatId);
 	const strongRetention = retentionForSlot("strong");
-	const engine: PiEngine = cacheCapture ? {
-		...conversationEngine,
-		streamFn: captureRequests(chatId, conversationEngine.streamFn, () => ({ retention: strongRetention(), level: conversationEngine.level })),
-	} : conversationEngine;
+	const engine = conversationEngine;
 	// Provider-qualified stamp (model slots wave): matches the price table's
 	// provider:id keys.
 	const modelId = `${engine.model.provider}:${engine.model.id}`;
@@ -901,6 +898,9 @@ async function admitChatInput(
 	const agentOpts: AgentBuildOptions = {
 		pluginContributions,
 		engine,
+		captureStream: cacheCapture
+			? (guarded) => captureRequests(chatId, guarded, () => ({ retention: strongRetention(), level: engine.level }))
+			: undefined,
 		callPurpose,
 		requestCycle,
 		...(nativeAcp ? {
