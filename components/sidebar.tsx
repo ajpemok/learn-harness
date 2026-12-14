@@ -3,10 +3,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { useBackdropDismiss } from "./backdrop-dismiss";
+import { sidebarOpen, sidebarToggle, type SidebarMode } from "./sidebar-state";
 import { MenuShell } from "@/components/menu-shell";
 import { DeleteFolderDialog, DeleteSessionDialog, folderDeleteCopy, type DeleteDialogCopy } from "@/components/delete-session-dialog";
 import type { ChatDeleteMode, ThemeMode } from "@/src/core";
-import { DumbbellIcon, FolderPlusIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
+import { DumbbellIcon, EllipsisIcon, FolderPlusIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
 import { ActivitySection } from "@/components/activity-dock";
 import { CoverageMenuBlock } from "@/components/extraction-coverage";
 import { LhMark } from "@/components/lh-mark";
@@ -32,34 +34,13 @@ import { PluginWidgets } from "@/components/plugins";
 import { PluginSidebarActions } from "@/components/plugin-chrome";
 import { HostContentRootContext, HostRouteLifetimeProvider } from "@/components/host-content-root";
 import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
-import { InteractionLayersProvider, useInteractionLayers, useOptionalInteractionLayers } from "@/components/interaction-layers";
+import { InteractionLayersProvider, useInteractionLayer, useInteractionLayers, useOptionalInteractionLayers } from "@/components/interaction-layers";
 import { StartupMessage, type StartupMessageOffer } from "@/components/startup-message";
 
-/**
- * Toggleable sidebar — NOT a modal drawer: no backdrop, no focus theft. It
- * sits inline next to the content and can stay open while working in a
- * session. Open state persists across pages (provider lives in the root
- * layout) and across reloads (localStorage).
- */
-
+// Only the inline sidebar persists. Electron still suppresses it below
+// SIDEBAR_AUTOCLOSE and asks the shell to widen on an explicit open.
 const STORAGE_KEY = "lh:sidebar-open";
 
-/*
- * Narrow-window behavior (owner, 2026-09-17): below SIDEBAR_AUTOCLOSE the
- * sidebar would squeeze the page below the 640px window floor (the two
- * numbers compose: 640 + 288 sidebar = 928), so it auto-closes — and
- * auto-RESTORES when the window widens again (owner choice: the sidebar
- * pops back, not a manual re-open). The whole behavior is one expression:
- * rendered = pref && !narrow, where pref is the persisted user choice.
- * Manual closes persist and stay closed; auto-close does not touch the
- * preference. Opening the sidebar while narrow asks the Electron shell to
- * widen the window to the threshold (window.lh.expandWindow, IPC in
- * electron/main.cjs) — the resize listener flips `narrow` and the sidebar
- * appears. In the plain browser there is no window to widen and no
- * suppression — a narrow tab opens the sidebar if the user says so.
- *
- * Mirrors SIDEBAR_AUTOCLOSE in electron/main.cjs — keep in sync.
- */
 import type { ChatGPTControlBridge, NativeSubscriptionControlBridge } from "@/src/core";
 import type { UpdateState } from "@/components/settings/update-settings.tsx";
 import { FilePathDropZone } from "@/components/file-path-drop-zone";
@@ -109,9 +90,11 @@ declare global {
 	}
 }
 
-const SidebarContext = createContext<{ open: boolean; requestedOpen: boolean; toggle: () => void }>({
+const SidebarContext = createContext<{ open: boolean; requestedOpen: boolean; drawer: boolean; closeDrawer: () => void; toggle: () => void }>({
 	open: false,
 	requestedOpen: false,
+	drawer: false,
+	closeDrawer: () => {},
 	toggle: () => {},
 });
 
@@ -132,7 +115,9 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	// Start closed so server and client first-render agree (no hydration
 	// mismatch); the stored value is applied after mount.
 	const [open, setOpen] = useState(false);
-	const [narrow, setNarrow] = useState(false);
+	const [mode, setMode] = useState<SidebarMode>("inline");
+	const [drawerOpen, setDrawerOpen] = useState(false);
+	const closeDrawer = useCallback(() => setDrawerOpen(false), []);
 	const [mounted, setMounted] = useState(false);
 
 	useEffect(() => {
@@ -163,25 +148,24 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 		return () => off?.();
 	}, []);
 
-	// Narrow-window auto-close/auto-restore (see SIDEBAR_AUTOCLOSE note):
-	// fires only on actual resizes — a boolean compare, no layout work.
-	// Both this and the mount effect land before the first paint, so a
-	// narrow window never flashes the open sidebar on load.
 	useEffect(() => {
-		if (!IS_ELECTRON) return; // plain-browser tabs open freely
-		const onResize = () => setNarrow(window.innerWidth < SIDEBAR_AUTOCLOSE);
+		const onResize = () => {
+			const drawer = !IS_ELECTRON && window.getComputedStyle?.(document.body).getPropertyValue?.("--lh-drawer")?.trim() === "1";
+			if (!drawer) closeDrawer();
+			setMode(drawer ? "drawer" : IS_ELECTRON && window.innerWidth < SIDEBAR_AUTOCLOSE ? "suppressed" : "inline");
+		};
 		onResize();
 		window.addEventListener("resize", onResize);
 		return () => window.removeEventListener("resize", onResize);
-	}, []);
+	}, [closeDrawer]);
 
 	const toggle = useCallback(() => {
-		// Opening while narrow (auto-closed, or the user's own closed-at-
-		// narrow): ask the shell to widen to the threshold — the resize
-		// listener flips `narrow` and the sidebar appears. The preference
-		// persists like any other open, so a restart at a narrow width
-		// still auto-restores when widened.
-		if (narrow && !open) {
+		const action = sidebarToggle(mode, open);
+		if (action === "toggle-drawer") {
+			setDrawerOpen(value => !value);
+			return;
+		}
+		if (action === "expand-window") {
 			localStorage.setItem(STORAGE_KEY, "0");
 			setOpen(true);
 			window.lh?.expandWindow();
@@ -191,7 +175,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 			localStorage.setItem(STORAGE_KEY, v ? "0" : "1");
 			return !v;
 		});
-	}, [narrow, open]);
+	}, [mode, open]);
 
 	// ⌘B: the global shortcut dispatches kbdEventForAction("toggle-sidebar")
 	// and the context answers on exactly that name — the shared spelling
@@ -207,7 +191,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	}, [toggle]);
 
 	return (
-		<SidebarContext.Provider value={{ open: open && !narrow, requestedOpen: open, toggle }}>
+		<SidebarContext.Provider value={{ open: sidebarOpen(mode, open, drawerOpen), requestedOpen: open, drawer: mode === "drawer", closeDrawer, toggle }}>
 			{/* transitions gated on mount: no slide-in flash on page load */}
 			<div className={cn("flex h-dvh", mounted && "[&_.sidebar-motion]:transition-[width,margin,opacity]")}>{children}</div>
 		</SidebarContext.Provider>
@@ -342,7 +326,7 @@ export function SessionRow({
 			data-testid={kbdSelected ? "session-row-kbd" : "session-row"}
 			data-session-id={chat.id}
 			className={cn(
-				"relative flex w-full items-center gap-2 pr-3 text-left hover:bg-accent",
+				"relative flex w-full items-center gap-2 pr-3 text-left hover:bg-accent coarse:min-h-10 coarse:pr-11",
 				compact ? SIDEBAR_COMPACT_ROW : "py-2",
 				active && "bg-accent",
 				kbdSelected && !active && "bg-accent/60 ring-1 ring-inset ring-border",
@@ -427,7 +411,16 @@ const KIND_FILTER_KEY = "lh:session-kind-filter";
 function SessionsSidebar() {
 	const { appearance: { compactSessionList } } = useAppearance();
 	const interactions = useInteractionLayers();
-	const { open, toggle } = useSidebar();
+	const { open, toggle, drawer, closeDrawer } = useSidebar();
+	const aside = useRef<HTMLElement>(null);
+	const backdrop = useBackdropDismiss(closeDrawer);
+	useInteractionLayer({
+		kind: "view", enabled: drawer && open, rootRef: aside,
+		onClose: () => { closeDrawer(); return "closed"; },
+	});
+	useEffect(() => {
+		if (drawer && open) aside.current?.focus({ preventScroll: true });
+	}, [drawer, open]);
 	const [chats, setChats] = useState<ChatListItem[] | null>(null);
 	const [query, setQuery] = useState("");
 	const [kindFilter, setKindFilter] = useState<SessionKindFilter>("all");
@@ -440,6 +433,7 @@ function SessionsSidebar() {
 		window.localStorage.setItem(KIND_FILTER_KEY, f);
 	}, []);
 	const pathname = usePathname();
+	useEffect(closeDrawer, [pathname, closeDrawer]);
 	const router = useRouter();
 	const { open: openSettings } = useSettingsDialog();
 
@@ -448,8 +442,9 @@ function SessionsSidebar() {
 	   message is sent (and that message becomes its title). Search: a
 	   client-side filter over the poll snapshot — no server round trip. */
 	const newSession = useCallback(() => {
+		closeDrawer();
 		router.push("/chat/new");
-	}, [router]);
+	}, [router, closeDrawer]);
 
 	/* FUZZY (owner round 8, 2026-10-05): subsequence match ranked by
 	 * fuzzyScore — prefix beats word-boundary beats scattered. FOLDERS
@@ -784,11 +779,18 @@ function SessionsSidebar() {
 							kbdSelected={kbdId === c.id}
 							onOpen={() => {
 								setKbdIndex(null);
+								closeDrawer();
 								router.push(`/chat/${c.id}`);
 							}}
 							onContextMenu={(e) => openContext(e, c)}
 						/>
 					)}
+					{renamingId !== c.id && <button type="button" aria-label={`Session Menu: ${c.title}`}
+						aria-expanded={ctxChatId === c.id} aria-haspopup="menu"
+						className="absolute top-1/2 right-0 hidden size-10 -translate-y-1/2 items-center justify-center rounded-md hover:bg-accent coarse:flex"
+						onClick={event => ctxChatId === c.id ? setCtxChatId(null) : openContext(event, c)}>
+						<EllipsisIcon className="size-4" />
+					</button>}
 				</SourceDragRow>
 			);
 		}
@@ -830,11 +832,18 @@ function SessionsSidebar() {
 	});
 
 	return (
+		<>
+		{drawer && open && <div aria-hidden="true" className="fixed inset-0 z-40 bg-background/60" {...backdrop} />}
 		<aside
-			className={cn("sidebar-motion shrink-0 overflow-hidden duration-200", open ? "w-72" : "w-0")}
+			ref={aside}
+			tabIndex={drawer ? -1 : undefined}
+			inert={drawer && !open}
+			className={cn("sidebar-motion shrink-0 overflow-hidden duration-200",
+				drawer ? "fixed inset-y-0 left-0 z-50 w-72 max-w-full bg-background outline-none transition-transform! safe-edges" : open ? "w-72" : "w-0",
+				drawer && !open && "-translate-x-full")}
 			aria-hidden={!open}
 		>
-			<div className="flex h-full w-72 flex-col border-r bg-background">
+			<div className="flex h-full w-72 drawer:w-full flex-col border-r bg-background">
 				{/* LH wordmark — the owner's header; close toggle sits at the edge.
 				    Merged chrome (2026-09-17): in Electron this band is the
 				    window's drag surface and starts after the traffic lights
@@ -858,6 +867,7 @@ function SessionsSidebar() {
 						<Link
 							href="/"
 							aria-label="Home"
+							onClick={closeDrawer}
 							className="owner-home lh-no-drag flex h-9 min-w-0 shrink-0 items-center gap-2 rounded-md px-1.5 transition-colors hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50"
 						>
 							<LhMark className="size-6" />
@@ -894,7 +904,7 @@ function SessionsSidebar() {
 						type="button"
 						data-testid="new-session-practice"
 						title="Practice"
-						onClick={() => router.push("/chat/new?mode=practice")}
+						onClick={() => { closeDrawer(); router.push("/chat/new?mode=practice"); }}
 						className="flex min-w-0 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs tracking-wider text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
 						<DumbbellIcon className="size-3 shrink-0" />
@@ -1200,6 +1210,7 @@ function SessionsSidebar() {
 					onDeleted={onFolderDeleted}
 				/>
 			</aside>
+		</>
 	);
 }
 

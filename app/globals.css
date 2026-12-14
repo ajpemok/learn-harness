@@ -4,6 +4,44 @@
 @source not inline("container");
 
 @custom-variant dark (&:is(.dark *));
+@custom-variant drawer {
+	@media (width < 58rem) {
+		&:where(html:not(.lh-electron) *) { @slot; }
+	}
+}
+@custom-variant narrow {
+	@media (width < 40rem) {
+		&:where(html:not(.lh-electron) *) { @slot; }
+	}
+}
+@custom-variant coarse {
+	@media (pointer: coarse) {
+		&:where(html:not(.lh-electron) *) { @slot; }
+	}
+}
+
+/* JS reads these flags when it needs the same breakpoints as the CSS. */
+body {
+	@variant drawer { --lh-drawer: 1; }
+	@variant narrow { --lh-narrow: 1; }
+}
+
+/* The keyboard resizes the layout viewport. Keep the editor legible
+   without triggering focus zoom, including the contenteditable composer. */
+body {
+	@variant narrow {
+		:is(input, textarea, select, [contenteditable=true]) { font-size: max(16px, 1em); }
+		.lh-input { font-size: max(16px, var(--lh-prose-size)); }
+		.lh-transcript-column { padding-inline: 0.75rem; }
+	}
+}
+
+@utility safe-edges {
+	padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+[data-page-frame] {
+	@variant drawer { @apply safe-edges; }
+}
 
 /*
  * THE SKIN — wave 5. Design tokens, the single place to restyle the app.
@@ -826,6 +864,16 @@ body {
    during motion, so text does not reflow and WCO chrome stays at the edge. */
 .lh-right-panel {
 	width: var(--lh-panel-width);
+	@variant narrow {
+		position: fixed;
+		inset: 0;
+		z-index: 40;
+		border: 0;
+		@apply safe-edges;
+		&:not([hidden]) { width: 100%; }
+		& > [data-right-panel-inner] { width: 100% !important; }
+		& > [role="separator"] { display: none; }
+	}
 }
 /* Tailwind's base [hidden] rule is important. Override it in the same
    layer for collapsed, retained DOM only; inert/aria-hidden still apply. */
@@ -901,6 +949,10 @@ header:has(> [data-right-panel-reveal]:not([hidden])) > [data-top-bar-flow] {
 .lh-wco-floating {
 	right: calc(0.5rem + var(--lh-wco-right, 0px) + var(--lh-panel-reveal-offset, 0px));
 	max-width: max(0px, calc(100% - 5.5rem - var(--lh-wco-right, 0px) - var(--lh-panel-reveal-offset, 0px)));
+	@variant drawer {
+		/* Leave room for the sidebar button and folder filter on the left. */
+		max-width: max(0px, calc(100% - 7rem - var(--lh-panel-reveal-offset, 0px)));
+	}
 }
 /* The reveal control is a flex child, not an absolutely positioned rail.
    Its own opaque positioned hitbox paints above the Home chrome rail: the
