@@ -190,6 +190,17 @@ describe("render — line breaks (remark-breaks)", () => {
 });
 
 describe("render — mermaid", () => {
+	it("shows a busy diagram only while the streaming fence is open", () => {
+		const stream = (text: string) => renderToStaticMarkup(<MessageResponse streaming isAnimating>{text}</MessageResponse>);
+		const source = "```mermaid\ngraph TD\nA --> B";
+		const pending = stream(source);
+		assert.match(pending, /data-testid="md-mermaid"[^>]*aria-busy="true"/);
+		assert.doesNotMatch(pending, /<svg|mermaid-error/);
+		const complete = stream(source + "\n```");
+		assert.match(complete, /pele-flowchart/);
+		assert.doesNotMatch(complete, /aria-busy="true"/);
+	});
+
 	it("renders a mermaid fence synchronously as a Pele diagram container, not a raw code block", () => {
 		const html = render("```mermaid\ngraph TD\nA --> B\n```");
 		assert.ok(html.includes("pele-flowchart"), "diagram renders synchronously as Pele SVG");
