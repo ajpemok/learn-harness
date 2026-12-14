@@ -396,7 +396,7 @@ test("native typing, token insertion/deletion and undo/redo share one history", 
 	assert.equal(f.value, "ab");
 });
 
-test("the focused composer offers Mod+Y to chat and keeps redo available", async () => {
+test("the focused composer reserves Ctrl+Y and Cmd+Y for redo even in an active chat", async () => {
 	const f = await fixture("");
 	await f.nativeText("draft");
 	await f.event("keydown", { key: "z", ctrlKey: true });
@@ -407,9 +407,10 @@ test("the focused composer offers Mod+Y to chat and keeps redo available", async
 		for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
 			const key = await f.event("keydown", { key: "y", ...mod });
 			assert.equal(key.defaultPrevented, true);
-			assert.equal(f.value, "");
+			assert.equal(f.value, "draft");
+			await f.event("keydown", { key: "z", ...mod });
 		}
-		assert.equal(toggles, 2);
+		assert.equal(toggles, 0);
 		await f.event("keydown", { key: "Z", ctrlKey: true, shiftKey: true });
 		assert.equal(f.value, "draft");
 	} finally {

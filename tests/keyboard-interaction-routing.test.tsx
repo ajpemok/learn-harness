@@ -102,13 +102,30 @@ it("one Escape closes only the cheat sheet's original owner and cannot reach abo
 	} finally { window.removeEventListener("lh:kbd-abort-turn", onAbort); }
 });
 
+it("Alt+Y claims Why in a text field and leaves redo to the editor", async () => {
+	const f = fixture();
+	await f.render(<Shortcuts />);
+	const field = document.body.appendChild(document.createElement("textarea"));
+	field.focus();
+	let toggles = 0;
+	const toggle = () => { toggles++; };
+	window.addEventListener("lh:kbd-toggle-why", toggle);
+	try {
+		assert.equal((await f.key(field, "y", { altKey: true })).defaultPrevented, true);
+		for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+			assert.equal((await f.key(field, "y", mod)).defaultPrevented, false);
+		}
+		assert.equal(toggles, 1);
+	} finally { window.removeEventListener("lh:kbd-toggle-why", toggle); }
+});
+
 it("the cheat sheet lists Toggle all Why on its key and an unbound core action as Unbound", async () => {
 	const f = fixture();
 	await f.render(<Shortcuts />);
 	await f.key(document.body, "?", { code: "Slash" });
 	const keyFor = (label: string) => [...document.querySelectorAll("[data-testid='cheat-sheet'] div")]
 		.find(row => row.firstElementChild?.textContent === label)?.querySelector("kbd")?.textContent;
-	assert.equal(keyFor("Toggle all Why"), formatBinding("mod+y"));
+	assert.equal(keyFor("Toggle all Why"), formatBinding("alt+y"));
 	assert.equal(keyFor("Toggle all agent thinking"), "Unbound");
 });
 

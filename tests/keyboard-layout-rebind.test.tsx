@@ -131,6 +131,8 @@ describe("core rebinds refuse a key another action uses", () => {
 		const event = await press({ key: "k", code: "KeyK", ctrlKey: true });
 		assert.equal(event.defaultPrevented, true);
 		assert.equal(alert(host), "Already used by Model Selector.");
+		await press({ key: "y", code: "KeyY", altKey: true });
+		assert.equal(alert(host), "Already used by Toggle all Why.");
 		assert.deepEqual(loadOverrides(), {});
 		assert.ok(armed(host, "find"));
 		await press({ key: "u", code: "KeyU", ctrlKey: true });

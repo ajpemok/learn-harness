@@ -38,9 +38,10 @@ describe("the ⌘B chain — keypress → binding → action → event", () => {
 		assert.equal(kbdEventForAction("toggle-user-thinking"), "lh:kbd-toggle-user-thinking");
 	});
 
-	it("mod+y is toggle-why; toggle-agent-thinking ships unbound", () => {
-		assert.equal(actionForBinding("mod+y"), "toggle-why");
-		assert.equal(bindingForAction("toggle-why"), "mod+y");
+	it("alt+y is toggle-why; toggle-agent-thinking ships unbound", () => {
+		assert.equal(actionForBinding("alt+y"), "toggle-why");
+		assert.equal(actionForBinding("mod+y"), undefined);
+		assert.equal(bindingForAction("toggle-why"), "alt+y");
 		assert.equal(kbdEventForAction("toggle-why"), "lh:kbd-toggle-why");
 		assert.equal(bindingForAction("toggle-agent-thinking"), "");
 		assert.equal(kbdEventForAction("toggle-agent-thinking"), "lh:kbd-toggle-agent-thinking");

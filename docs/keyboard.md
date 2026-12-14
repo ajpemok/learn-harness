@@ -18,7 +18,7 @@ in-app cheat sheet. See [Getting started](getting-started.md) for setup.
 | New session | Mod+N; Mod+Shift+O in a browser |
 | Rename current session | F2 |
 | Toggle all your thinking in the session | Mod+T; Alt+T in a browser |
-| Toggle all Why explanations in the session | Mod+Y |
+| Toggle all Why explanations in the session | Alt+Y |
 | Toggle all agent thinking in the session | Unbound |
 | Find in session / search graph or chains view | Mod+F |
 | Shortcut cheat sheet | ? |
@@ -38,8 +38,8 @@ browser's own action for that chord does not also run. This holds when no
 mounted surface answers the action. Bare keys and Shift+Tab keep their own
 handling, and a chord with no registered action stays with the browser.
 
-In an active chat, **Mod+Y** also toggles Why from the composer. **Mod+Shift+Z**
-redoes a composer edit. Rebinding Why frees **Mod+Y** for composer redo.
+In an active chat, **Alt+Y** also toggles Why from the composer.
+**Mod+Y** and **Mod+Shift+Z** redo a composer edit.
 
 **Settings → Keyboard** displays the registry and offers Rebind, per-action
 Reset, and Reset all controls. Overrides are stored on this device in
