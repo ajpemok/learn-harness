@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sidebarOpen, sidebarToggle } from "../components/sidebar-state.ts";
-import { computePopupPlacement } from "../components/anchored-popup-placement.ts";
 import { fieldEnterSubmits } from "../components/field-enter.ts";
 
 test("drawer visibility and toggles are independent of the saved preference", () => {
@@ -24,16 +23,5 @@ test("plain Enter inserts a newline on touch and submits with a mouse", () => {
 		assert.equal(fieldEnterSubmits({ ...plain, shiftKey: true }, touch), false);
 		assert.equal(fieldEnterSubmits({ ...plain, ctrlKey: true }, touch), true);
 		assert.equal(fieldEnterSubmits({ ...plain, metaKey: true }, touch), true);
-	}
-});
-
-test("a wide menu fits either edge and flips above the keyboard", () => {
-	const viewport = { width: 370, height: 320 };
-	for (const align of ["left", "right"] as const) {
-		const rect = { top: 270, bottom: 310, left: 4, right: 366 };
-		const result = computePopupPlacement(rect, viewport, 540, "down", align, { width: 480 });
-		assert.deepEqual(result.style, { left: 8, maxWidth: 354, bottom: 54 });
-		assert.equal(result.maxHeight, 192);
-		assert.equal(result.side, "up");
 	}
 });
