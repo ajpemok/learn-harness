@@ -11,6 +11,14 @@ import { seedAuthoringReferenceFixture } from "./helpers/plugin-authoring-fixtur
 
 const source = fs.readFileSync(new URL("../scripts/build-server.mjs", import.meta.url), "utf8");
 const STANDALONE = path.join(".next", "standalone");
+const BROWSER_ICONS = [
+	"public/icons/apple-touch-icon.png", "public/icons/icon-192.png",
+	"public/icons/icon-512.png", "public/icons/icon-512-maskable.png",
+];
+const BROWSER_ROUTES = [
+	".next/server/app/icon.svg.body",
+	".next/server/app/manifest.webmanifest.body", ".next/server/app/manifest.webmanifest.meta",
+];
 const PROMPT = path.join("src", "agent", "system-prompt.md");
 const NATIVE_VARIANT = `${process.platform}-${process.arch}${process.platform === "win32" ? "-msvc" : process.platform === "linux" ? "-gnu" : ""}`;
 const CANVAS_BINARY = `node_modules/@napi-rs/canvas-${NATIVE_VARIANT}/skia.${NATIVE_VARIANT}.node`;
@@ -70,6 +78,8 @@ function withPayload(test: (fixture: {
 		write(path.join(STANDALONE, "server.js"));
 		write(path.join(".next", "static", "runtime.js"));
 		for (const file of ["asset.txt", "fonts/cmunbx.ttf", "siwc/chatgpt-logo-white.svg", "worklets/pcm-capture.js"]) write(path.join("public", file));
+		for (const file of BROWSER_ICONS) write(file);
+		for (const file of BROWSER_ROUTES) write(path.join(STANDALONE, file));
 		write(path.join(STANDALONE, PROMPT));
 		// These assets are discovered from source at build time, rather than a
 		// hard-coded list of which fragments or provider files exist today.
@@ -331,6 +341,8 @@ describe("desktop standalone payload", () => {
 	it("refuses missing runtime assets, including files discovered from source and native manifests", () => {
 		for (const asset of [
 			PROMPT,
+			...BROWSER_ICONS,
+			...BROWSER_ROUTES,
 			"public/worklets/pcm-capture.js",
 			"src/agent/prompts/side-chat/90-style.md",
 			"src/agent/prompts/shared/10-voice.md",

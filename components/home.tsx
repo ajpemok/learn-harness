@@ -1,5 +1,6 @@
 "use client";
 
+import { fieldEnterSubmits } from "./field-enter";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { SurfaceRegion, usePageSurfaceBoundary, useSurfaceChromeStyle } from "./plugin-surfaces";
@@ -278,7 +279,7 @@ export function Home({
 								dictation.cancel();
 								return;
 							}
-							if (e.key === "Enter" && !e.shiftKey) {
+							if (e.key === "Enter" && !e.shiftKey && fieldEnterSubmits(e)) {
 								e.preventDefault();
 								void start();
 							}

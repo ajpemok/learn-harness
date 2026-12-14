@@ -50,6 +50,34 @@ async function key(controller: InteractionLayersController, target: Element, val
 	return event;
 }
 
+test("ordinary menus clamp to the viewport only when narrow CSS is active", async () => withDom(async (_, render) => {
+	Object.assign(window, { innerWidth: 370, innerHeight: 320 });
+	const style = window.getComputedStyle;
+	window.getComputedStyle = element => Object.assign(style(element), {
+		getPropertyValue: (key: string) => (element as HTMLElement).style.getPropertyValue(key),
+	});
+	await render(<MenuShell testid="wide" menuClass="fixture" preferredSide="down"
+		getAnchorRect={() => ({ top: 270, bottom: 310, left: 4, right: 366 })}><button>Option</button></MenuShell>);
+	const menu = document.querySelector<HTMLElement>('[data-testid="wide"]')!;
+	Object.defineProperty(menu, "scrollHeight", { value: 540 });
+	menu.getBoundingClientRect = () => ({ width: 480 } as DOMRect);
+	const resize = async (flag: string) => {
+		document.body.style.setProperty("--lh-narrow", flag);
+		await act(async () => {
+			window.dispatchEvent(new window.Event("resize"));
+			await new Promise(resolve => requestAnimationFrame(resolve));
+		});
+	};
+	await resize("1");
+	assert.equal(menu.style.left, "8px");
+	assert.equal(menu.style.maxWidth, "354px");
+	assert.equal(menu.style.bottom, "54px");
+	assert.equal(menu.style.maxHeight, "192px");
+	await resize("");
+	assert.equal(menu.style.right, "4px");
+	assert.ok(!menu.style.maxWidth);
+}));
+
 function ModalMenu({ blocked = false, searchable = false }: { blocked?: boolean; searchable?: boolean }) {
 	const [open, setOpen] = useState(true), [menu, setMenu] = useState(false), [edited, setEdited] = useState(true);
 	const trigger = useRef<HTMLButtonElement>(null);

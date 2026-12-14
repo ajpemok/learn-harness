@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isSelectionRectVisible, resolveSelectionActionPosition } from "../components/selection-actions.ts";
+import { observeSelectionActions, isSelectionRectVisible, resolveSelectionActionPosition } from "../components/selection-actions.ts";
 
 const bounds = { left: 100, top: 50, right: 700, bottom: 650 };
 const viewport = { width: 1000, height: 800 };
@@ -28,3 +28,31 @@ describe("isSelectionRectVisible", () => {
 		assert.equal(isSelectionRectVisible(rect, [{ left: 0, top: 0, right: 100, bottom: 100 }, { left: 0, top: 20, right: 100, bottom: 30 }]), false);
 	});
 });
+
+for (const end of ["pointerup", "pointercancel"]) {
+	it(`shows touch selection after ${end} without a mouseup`, () => {
+		const shown: unknown[] = [];
+		const pending = new Set<() => void>();
+		const view = Object.assign(new EventTarget(), {
+			setTimeout(callback: () => void) { pending.add(callback); return callback; },
+			clearTimeout(callback: () => void) { pending.delete(callback); },
+			requestAnimationFrame(callback: () => void) { callback(); },
+		});
+		const document = Object.assign(new EventTarget(), { defaultView: view, closest: () => null });
+		const element = Object.assign(new EventTarget(), { ownerDocument: document, contains: () => true });
+		const observer = observeSelectionActions({
+			element: element as unknown as HTMLElement, getActionElement: () => null, restoreAfterScroll: false,
+			onSelection: point => shown.push(point), onDismiss: () => {},
+		});
+		document.dispatchEvent(Object.assign(new Event("pointerdown"), { pointerType: "touch", button: 0 }));
+		observer.selectionChanged();
+		assert.equal(pending.size, 0);
+		element.dispatchEvent(new Event("contextmenu"));
+		(end === "pointerup" ? document : view).dispatchEvent(new Event(end));
+		assert.equal(pending.size, 1);
+		observer.selectionChanged();
+		for (const callback of pending) callback();
+		assert.deepEqual(shown, [null]);
+		observer.dispose();
+	});
+}

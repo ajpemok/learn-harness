@@ -1,5 +1,6 @@
 "use client";
 
+import { fieldEnterSubmits, useTouchKeyboard } from "./field-enter";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { ViewReaderRef, NativeQuestionViewState } from "./session-view-readers";
 import { ArrowDownIcon, ChevronRightIcon, PlayIcon } from "lucide-react";
@@ -399,6 +400,7 @@ function QuestionDockForm({
 	const kind = toolQuestionKind(toolName);
 	const controller = useOptionalInteractionLayers();
 	const clipboard = useLearnerImageClipboard(Boolean(active && onPrepareSubmission), imageDraft);
+	const touch = useTouchKeyboard();
 	const rootRef = useRef<HTMLDivElement>(null);
 	const questionPartRef = useRef<HTMLDivElement>(null);
 	const optionsRef = useRef<HTMLDivElement>(null);
@@ -940,7 +942,7 @@ function QuestionDockForm({
 						<QuestionOptionMark multiple={qd.mode === "multi-select"} selected={sel.otherSelected} />
 						<PathInput
 							ref={otherInputRef}
-							singleLine
+							singleLine={!touch}
 							value={other}
 							onValueChange={(value) => {
 								setOther(value);
@@ -963,17 +965,10 @@ function QuestionDockForm({
 									e.currentTarget.blur();
 									setKbdIdx(optionCount);
 								}
-									// Enter submits directly (owner, keyboard round 2026-10-06):
-									// the custom answer is a single-line input — no newline
-									// to protect, and typing has already selected the row, so
-									// the payload is ready. Every Enter (shift or not — nothing
-									// else could ever happen in a one-line field) rides the
-									// same submit seam as the button, dictation finish-first
-									// included.
-									if (e.key === "Enter") {
-										e.preventDefault();
-										submit();
-									}
+								if (e.key === "Enter" && (!touch || fieldEnterSubmits(e, touch))) {
+									e.preventDefault();
+									submit();
+								}
 							}}
 							placeholder={OTHER_PLACEHOLDER}
 							className={QC_OTHER_INPUT}
@@ -1065,9 +1060,7 @@ function QuestionDockForm({
 									onEscape();
 									return;
 								}
-								// Chat convention: Enter submits, Shift+Enter is a newline;
-								// ⌘/Ctrl+Enter also submits (universal across the app).
-								if (e.key === "Enter" && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
+								if (e.key === "Enter" && fieldEnterSubmits(e)) {
 									e.preventDefault();
 									submit();
 								}
@@ -1096,10 +1089,7 @@ function QuestionDockForm({
 									onEscape();
 									return;
 								}
-								// THE STANDARD CHORD (owner round 5, 2026-10-05): Enter
-								// submits, Shift+Enter is a newline, ⌘/Ctrl+Enter works
-								// too — identical to the practice dock and the composer.
-								if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
+								if (e.key === "Enter" && fieldEnterSubmits(e)) {
 									e.preventDefault();
 									submit();
 								}
@@ -1115,7 +1105,7 @@ function QuestionDockForm({
 					)}
 					<div className="flex items-center justify-between gap-2 p-1">
 						<span aria-hidden className="pl-1.5 text-xs text-muted-foreground">
-								{compactionRunning ? "compacting session…" : "↵ submits · ⇧↵ newline"}
+								{compactionRunning ? "compacting session…" : <span className="coarse:hidden narrow:hidden">↵ submits · ⇧↵ newline</span>}
 						</span>
 						<Button
 							type="submit"

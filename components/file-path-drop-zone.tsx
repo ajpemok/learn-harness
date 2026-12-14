@@ -10,9 +10,10 @@ export const BROWSER_NOTICE = "Local file paths can only be attached in the desk
 
 /** The content area only: the sidebar is deliberately outside this zone.
  * Existing files stay where they are; only quoted path strings enter drafts. */
-export function FilePathDropZone({ children, className, onContentRoot }: {
+export function FilePathDropZone({ children, className, onContentRoot, inert }: {
 	children: React.ReactNode;
 	className?: string;
+	inert?: boolean;
 	onContentRoot?: (element: HTMLElement | null) => void;
 }) {
 	const root = useRef<HTMLElement>(null);
@@ -42,6 +43,7 @@ export function FilePathDropZone({ children, className, onContentRoot }: {
 	return (
 		<main
 			ref={root}
+			inert={inert}
 			className={className}
 			data-testid="file-path-drop-zone"
 			onDragEnter={(event) => {

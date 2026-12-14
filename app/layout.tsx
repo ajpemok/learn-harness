@@ -1,5 +1,6 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono, Source_Sans_3 } from "next/font/google";
+import { headers } from "next/headers";
 import { connection } from "next/server";
 import "katex/dist/katex.min.css";
 import "./globals.css";
@@ -16,7 +17,14 @@ import { readThemeBoot } from "@/src/server";
 const ui = JetBrains_Mono({ subsets: ["latin"], variable: "--font-jetbrains" });
 const prose = Source_Sans_3({ subsets: ["latin"], variable: "--font-sans3" });
 
+export const viewport: Viewport = {
+	viewportFit: "cover",
+	interactiveWidget: "resizes-content",
+	themeColor: "#141414",
+};
+
 export const metadata: Metadata = {
+	icons: { icon: { url: "/icon.svg", type: "image/svg+xml", sizes: "any" }, apple: "/icons/apple-touch-icon.png" },
 	title: "Learn Harness",
 	description: "Learn through lessons, questions and practice. Keep a knowledge graph of the material you cover.",
 };
@@ -28,10 +36,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
 	// prerendered route (settings) would bake the BUILD machine's record.
 	await connection();
 	const { appearance, theme, vars } = readThemeBoot();
+	const electron = (await headers()).get("user-agent")?.includes("Electron");
 	return (
 		<html
 			lang="en-AU"
-			className={`${theme.mode} ${ui.variable} ${prose.variable}`}
+			className={`${theme.mode} ${ui.variable} ${prose.variable}${electron ? " lh-electron" : ""}`}
 			style={vars as React.CSSProperties}
 			suppressHydrationWarning
 		>
