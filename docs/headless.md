@@ -107,8 +107,9 @@ container. It owns the subscription credentials and the Claude Code sign-in.
 | Secondary | `LH_PROVIDER_ROLE=secondary`, `LH_PROVIDER_SOCKET` | Runtime socket directory, and the key directory read-only |
 
 Both instances set `LH_AUTH_FILE` inside the key directory. Keys, model choices,
-the Claude Code switch and any custom endpoint follow the primary, and the
-secondary refuses changes to them. Anyone who can open either instance uses the
+the Claude Code and Antigravity switches, any custom endpoint and the dictation
+engine, address, model and key follow the primary, and the secondary refuses
+changes to them. Only the dictation language is set per instance. Anyone who can open either instance uses the
 same subscriptions. An incomplete configuration stops the server from starting.
 Check the service with `node provider-service.mjs --health`. Losing it disconnects
 both instances until it returns.
