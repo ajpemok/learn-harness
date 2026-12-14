@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useBackdropDismiss } from "./backdrop-dismiss";
@@ -218,6 +218,7 @@ export function SidebarToggle() {
 				variant="ghost"
 				size="icon"
 				aria-label="Open Sidebar"
+				data-sidebar-toggle=""
 				aria-hidden={open}
 				tabIndex={open ? -1 : 0}
 				onClick={toggle}
@@ -408,6 +409,15 @@ function SessionsSidebar() {
 	const { open, toggle, drawer, closeDrawer } = useSidebar();
 	const aside = useRef<HTMLElement>(null);
 	const backdrop = useBackdropDismiss(closeDrawer);
+	const [slide, setSlide] = useState(false);
+	useEffect(() => {
+		if (!drawer) return;
+		// Paint the closed drawer off screen before enabling either direction.
+		let frame = requestAnimationFrame(() => {
+			frame = requestAnimationFrame(() => setSlide(true));
+		});
+		return () => { cancelAnimationFrame(frame); setSlide(false); };
+	}, [drawer]);
 	useInteractionLayer({
 		kind: "view", enabled: drawer && open, rootRef: aside,
 		onClose: () => { closeDrawer(); return "closed"; },
@@ -436,9 +446,9 @@ function SessionsSidebar() {
 	   message is sent (and that message becomes its title). Search: a
 	   client-side filter over the poll snapshot — no server round trip. */
 	const newSession = useCallback(() => {
-		closeDrawer();
+		if (pathname === "/chat/new") closeDrawer();
 		router.push("/chat/new");
-	}, [router, closeDrawer]);
+	}, [router, pathname, closeDrawer]);
 
 	/* FUZZY (owner round 8, 2026-10-05): subsequence match ranked by
 	 * fuzzyScore — prefix beats word-boundary beats scattered. FOLDERS
@@ -773,7 +783,7 @@ function SessionsSidebar() {
 							kbdSelected={kbdId === c.id}
 							onOpen={() => {
 								setKbdIndex(null);
-								closeDrawer();
+								if (pathname === `/chat/${c.id}`) closeDrawer();
 								router.push(`/chat/${c.id}`);
 							}}
 							onContextMenu={(e) => openContext(e, c)}
@@ -827,13 +837,14 @@ function SessionsSidebar() {
 
 	return (
 		<>
-		{drawer && open && <div aria-hidden="true" className="fixed inset-0 z-40 bg-background/60" {...backdrop} />}
+		{drawer && open && <div data-testid="sidebar-backdrop" aria-hidden="true" className="fixed inset-0 z-40 bg-background/60" {...backdrop} />}
 		<aside
 			ref={aside}
 			tabIndex={drawer ? -1 : undefined}
 			inert={drawer && !open}
 			className={cn("sidebar-motion shrink-0 overflow-hidden duration-200",
-				drawer ? "fixed inset-y-0 left-0 z-50 w-72 max-w-full bg-background outline-none transition-transform! safe-edges" : open ? "w-72" : "w-0",
+				drawer ? "fixed inset-y-0 left-0 z-50 w-72 max-w-full bg-background outline-none safe-edges" : open ? "w-72" : "w-0",
+				drawer && (slide ? "transition-transform!" : "transition-none!"),
 				drawer && !open && "-translate-x-full")}
 			aria-hidden={!open}
 		>
@@ -861,7 +872,7 @@ function SessionsSidebar() {
 						<Link
 							href="/"
 							aria-label="Home"
-							onClick={closeDrawer}
+							onClick={pathname === "/" ? closeDrawer : undefined}
 							className="owner-home lh-no-drag flex h-9 min-w-0 shrink-0 items-center gap-2 rounded-md px-1.5 transition-colors hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50"
 						>
 							<LhMark className="size-6" />
@@ -898,7 +909,7 @@ function SessionsSidebar() {
 						type="button"
 						data-testid="new-session-practice"
 						title="Practice"
-						onClick={() => { closeDrawer(); router.push("/chat/new?mode=practice"); }}
+						onClick={() => { if (pathname === "/chat/new") closeDrawer(); router.push("/chat/new?mode=practice"); }}
 						className="flex min-w-0 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs tracking-wider text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
 						<DumbbellIcon className="size-3 shrink-0" />
@@ -956,6 +967,7 @@ function SessionsSidebar() {
 									const target = shown![kbdIndex !== null && kbdIndex < n ? kbdIndex : 0];
 									if (!target) return;
 									e.preventDefault();
+									if (pathname === `/chat/${target.id}`) closeDrawer();
 									router.push(`/chat/${target.id}`);
 									setKbdIndex(null);
 									e.currentTarget.blur();
@@ -1211,13 +1223,23 @@ function SessionsSidebar() {
 /** The app frame: sidebar inline + content. Rendered once in the root layout. */
 export function AppShell({ children }: { children: React.ReactNode }) {
 	const [contentRoot, setContentRoot] = useState<HTMLElement | null>(null);
+	const { drawer, open } = useSidebar();
+	const drawerOpen = drawer && open;
+	const wasOpen = useRef(false);
+	useLayoutEffect(() => {
+		if (wasOpen.current && drawer && !open) {
+			// Navigation can replace the header that opened the drawer.
+			contentRoot?.querySelector<HTMLElement>("[data-sidebar-toggle]")?.focus({ preventScroll: true });
+		}
+		wasOpen.current = drawerOpen;
+	}, [contentRoot, drawer, open, drawerOpen]);
 	const pathname = usePathname();
 	return (
 		<HostRouteLifetimeProvider pathname={pathname}>
 		<HostContentRootContext.Provider value={contentRoot}>
 			<InteractionLayersProvider><SettingsDialogProvider>
 				<SessionsSidebar />
-				<FilePathDropZone className="relative isolate min-w-0 flex-1" onContentRoot={setContentRoot}>{children}</FilePathDropZone>
+				<FilePathDropZone inert={drawerOpen} className="relative isolate min-w-0 flex-1" onContentRoot={setContentRoot}>{children}</FilePathDropZone>
 				{/* The single document-level keydown listener (keyboard wave A) —
 				    after the content in the tree, but it's window-level so order only
 				    matters for the events it dispatches, never for DOM priority. */}
