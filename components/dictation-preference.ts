@@ -19,6 +19,7 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 	let revision = 0;
 	let needsRead = true;
 	let unconfirmedSelection = false;
+	let providersReadOnly = false;
 	const listeners = new Set<() => void>();
 	const publish = (patch: Partial<typeof INITIAL>) => {
 		snapshot = { ...snapshot, ...patch };
@@ -35,12 +36,13 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 			try {
 				const res = await request("/api/settings", { cache: "no-store" });
 				if (!res.ok) throw new Error();
-				const body = await res.json() as { settings: UserSettings | null; dictationEngine?: unknown };
+				const body = await res.json() as { settings: UserSettings | null; dictationEngine?: unknown; providersReadOnly?: boolean };
 				if (!("settings" in body)) throw new Error();
 				const record = sanitizeUserSettings(body.settings);
 				if (body.settings !== null && record === null) throw new Error();
 				if (version !== revision) return getConfig();
 				const section = record?.dictation ?? {};
+				providersReadOnly = body.providersReadOnly === true;
 				needsRead = false;
 				unconfirmedSelection = false;
 				const selectedEngine = isDictationEngineId(body.dictationEngine) || body.dictationEngine === null ? body.dictationEngine : undefined;
@@ -62,21 +64,23 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 		if (writing || snapshot.section === undefined) return Promise.resolve(false);
 		const desired = sanitizeDictationSettings({ ...snapshot.section, ...patch });
 		const changesRouting = Object.keys(patch).some(key => key !== "language");
+		if (providersReadOnly && changesRouting) return Promise.resolve(false);
 		revision++;
 		reading = null;
 		writing = Promise.resolve().then(async () => {
 			try {
 				const res = await request("/api/settings/dictation", {
 					method: "PUT", headers: { "Content-Type": "application/json" },
-					body: JSON.stringify(desired),
+					body: JSON.stringify(providersReadOnly ? { language: desired.language } : desired),
 				});
 				if (!res.ok) throw new Error();
 				const body = await res.json() as { settings: UserSettings };
-				const confirmed = body.settings?.dictation;
-				if (!confirmed || JSON.stringify(sanitizeDictationSettings(confirmed as Record<string, unknown>)) !== JSON.stringify(desired)) throw new Error();
+				if (!body.settings?.dictation) throw new Error();
+				const confirmed = sanitizeDictationSettings(body.settings.dictation as Record<string, unknown>);
+				if (providersReadOnly ? confirmed.language !== desired.language : JSON.stringify(confirmed) !== JSON.stringify(desired)) throw new Error();
 				needsRead = false;
 				unconfirmedSelection = false;
-				publish({ section: desired, language: resolve(desired).language, selectedEngine: desired.engine ?? snapshot.selectedEngine, error: null });
+				publish({ section: confirmed, language: resolve(confirmed).language, selectedEngine: confirmed.engine ?? snapshot.selectedEngine, error: null });
 				saved();
 				return true;
 			} catch {

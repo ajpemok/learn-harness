@@ -70,6 +70,10 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 		return Response.json({ error: PROVIDERS_MANAGED_MESSAGE }, { status: 403 });
 	}
 	const body = await request.json().catch(() => null);
+	const localLanguage = section === "dictation" && providersReadOnly();
+	if (localLanguage && body && typeof body === "object" && Object.keys(body).some(key => key !== "language")) {
+		return Response.json({ error: PROVIDERS_MANAGED_MESSAGE }, { status: 403 });
+	}
 	const parsed = parser(body);
 	if (!parsed.ok) {
 		return Response.json({ error: parsed.error }, { status: 400 });
@@ -151,7 +155,7 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	// Read-modify-write ONE section of the record; everything else rides
 	// along untouched (other sections, unknown keys — sanitize preserves).
 	const next = { ...record, [section]: sectionOut };
-	if (section === "dictation" && (record.dictation?.customBaseUrl ?? "") !== ((sectionOut as DictationSettings).customBaseUrl ?? "")) {
+	if (section === "dictation" && !localLanguage && (record.dictation?.customBaseUrl ?? "") !== ((sectionOut as DictationSettings).customBaseUrl ?? "")) {
 		try {
 			// Rebinding must not retain a usable credential even if a later
 			// settings write fails or the old URL is subsequently restored.

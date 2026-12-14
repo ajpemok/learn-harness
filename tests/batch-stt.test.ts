@@ -18,7 +18,7 @@ const { writeSettings } = await import("../src/store/settings.ts");
 const { authStore, writeCustomSttAuth } = await import("../src/store/auth.ts");
 const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
 const { GET: getSettings } = await import("../app/api/settings/route.ts");
-const { SETTINGS_FILE } = await import("../config.ts");
+const { SETTINGS_FILE, SHARED_PROVIDER_SETTINGS_FILE } = await import("../config.ts");
 
 const defaults: Required<DictationSettings> = {
 	engine: "openai", language: "en", customBaseUrl: "", customModel: "", groqModel: "whisper-large-v3-turbo",
@@ -48,6 +48,68 @@ function mutation(method: string, body: object) {
 	}));
 }
 const getKey = () => customSttKeyGet(new Request("http://localhost/api/stt/custom-key"));
+
+test("the primary owns transcription routing and credentials while each site owns its language", async (t) => {
+	const original = process.env;
+	process.env = { ...original, LH_PROVIDER_ROLE: "primary", LH_PROVIDER_SOCKET: "fixture", LH_PROVIDER_ADMIN_SOCKET: "admin" };
+	t.after(() => { process.env = original; });
+	const put = (body: object) => putSettings(new Request("http://localhost/api/settings/dictation", {
+		method: "PUT", body: JSON.stringify(body),
+	}), { params: Promise.resolve({ section: "dictation" }) });
+	const routing = { ...custom, groqModel: "whisper-large-v3" } as const;
+	assert.equal((await put(routing)).status, 200);
+	assert.equal((await mutation("PUT", { baseUrl: base, key: "fake-custom" })).status, 200);
+	assert.deepEqual(JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8")).dictation, { language: "en" });
+	const primaryFile = fs.readFileSync(SHARED_PROVIDER_SETTINGS_FILE, "utf8");
+	assert.equal(JSON.parse(primaryFile).dictation.language, undefined);
+	assert.ok(!primaryFile.includes("fake-custom"));
+
+	process.env.LH_PROVIDER_ROLE = "secondary";
+	delete process.env.LH_PROVIDER_ADMIN_SOCKET;
+	fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ version: 1, dictation: { engine: "openai", language: "pl" } }));
+	const config = { ...routing, language: "fr" } as const;
+	const before = await (await getSettings()).json();
+	assert.equal(before.providersReadOnly, true);
+	assert.equal(before.dictationEngine, "custom");
+	assert.equal(before.settings.dictation.language, "pl");
+	const saved = await put({ language: "fr" });
+	assert.equal(saved.status, 200);
+	assert.deepEqual((await saved.json()).settings.dictation, config);
+	assert.deepEqual(JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8")).dictation, { language: "fr" });
+	for (const change of [{ engine: "openai" }, { customModel: "new" }, { groqModel: defaults.groqModel }, { customBaseUrl: base + "/new", language: "pl" }]) {
+		assert.equal((await put(change)).status, 403);
+	}
+	for (const method of ["PUT", "DELETE"]) assert.equal((await mutation(method, { baseUrl: base, key: "replacement" })).status, 403);
+	assert.equal(fs.readFileSync(SHARED_PROVIDER_SETTINGS_FILE, "utf8"), primaryFile);
+	assert.equal((await batchTranscriptionPost(recording(defaults), "openai", deps())).status, 409);
+	const result = await batchTranscriptionPost(recording(config), "custom", deps(async (url, init) => {
+		assert.equal(String(url), base + "/audio/transcriptions");
+		assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fake-custom");
+		assert.equal((init?.body as FormData).get("model"), config.customModel);
+		assert.equal((init?.body as FormData).get("language"), "fr");
+		return Response.json({ text: "bonjour" });
+	}));
+	assert.equal(result.status, 200);
+
+	process.env.LH_PROVIDER_ROLE = "primary";
+	process.env.LH_PROVIDER_ADMIN_SOCKET = "admin";
+	assert.equal((await put({ ...config, engine: "groq" })).status, 200);
+	process.env.LH_PROVIDER_ROLE = "secondary";
+	delete process.env.LH_PROVIDER_ADMIN_SOCKET;
+	assert.equal((await batchTranscriptionPost(recording(config), "custom", deps())).status, 409);
+	const groq = { ...config, engine: "groq" } as const;
+	const transcribed = await batchTranscriptionPost(recording(groq), "groq", deps(async (url, init) => {
+		assert.equal(String(url), "https://api.groq.com/openai/v1/audio/transcriptions");
+		assert.equal((init?.body as FormData).get("model"), groq.groqModel);
+		assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fake-groq");
+		return Response.json({ text: "bonjour" });
+	}));
+	assert.equal(transcribed.status, 200);
+
+	fs.writeFileSync(SHARED_PROVIDER_SETTINGS_FILE, JSON.stringify({ version: 1, dictation: { engine: "invalid" } }));
+	process.env.DEEPGRAM_API_KEY = "fixture";
+	assert.equal((await (await getSettings()).json()).dictationEngine, undefined);
+});
 
 test("settings reports the live engine choice, without exposing credentials or persisting defaults", async () => {
 	writeSettings({ version: 1, dictation: { language: "pl" } });

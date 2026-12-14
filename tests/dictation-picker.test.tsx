@@ -47,7 +47,7 @@ async function fixture(failRead = false) {
 		record: { version: 1, dictation: { language: "en" } } as UserSettings,
 		writes: [] as string[], failWrite: false, outerEscapes: 0,
 		failRead,
-		keys: [] as AuthKeyStatus[],
+		readOnly: false, keys: [] as AuthKeyStatus[],
 		selectedOverride: undefined as DictationEngineId | null | undefined,
 		nextWrite: undefined as Promise<Response> | undefined,
 	};
@@ -60,7 +60,8 @@ async function fixture(failRead = false) {
 		requestAnimationFrame: (callback: FrameRequestCallback) => setTimeout(() => callback(0), 0),
 		cancelAnimationFrame: clearTimeout,
 		fetch: async (url: string, init?: RequestInit) => {
-			if (url === "/api/keys") return Response.json({ keys: state.keys, providers: [] });
+			if (url === "/api/keys") return Response.json({ keys: state.keys, providers: [], readOnly: state.readOnly });
+			if (url === "/api/stt/custom-key") return Response.json({ keyPresent: true });
 			if (url === "/api/stt/local") return Response.json({ model: { id: "parakeet", label: "Parakeet", state: "missing", totalBytes: 670_000_000 } });
 			if (url === "/api/settings") return state.failRead ? Response.json({}, { status: 500 }) : Response.json({ settings: state.record, dictationEngine: state.selectedOverride === undefined ? selectedDictationEngine(state.record.dictation?.engine, state.keys.some(key => key.id === "DEEPGRAM_API_KEY" && key.present)) : state.selectedOverride });
 			assert.equal(url, "/api/settings/dictation");
@@ -223,6 +224,22 @@ test("capture locks the row and dismisses an open language menu until capture en
 	assert.equal(trigger().disabled, false);
 	await click(trigger());
 	assert(menu());
+});
+
+test("a secondary displays the custom server and model but leaves only language editable", async () => {
+	const f = await fixture();
+	f.state.readOnly = true;
+	f.state.record.dictation = { engine: "custom", customBaseUrl: "https://speech.example/v1", customModel: "speech-1" };
+	await act(async () => { notifySettingsSaved("dictation"); });
+	const { KeysSection } = await import("../components/settings/keys-section.tsx");
+	await f.render(<KeysSection />);
+	assert.ok(byTest("dictation-engine").closest("fieldset[disabled]"));
+	assert.ok(!trigger().closest("fieldset[disabled]"));
+	assert.ok(!byTest("dictation-custom-editor-toggle"));
+	const text = byTest("group-dictation").textContent!;
+	assert.match(text, /speech\.example/);
+	assert.match(text, /speech-1/);
+	assert.match(text, /Configured/);
 });
 
 for (const source of ["none", "file", "env"] as const) test(`Language is below the full key row for ${source}-owned keys, including editing`, async () => {

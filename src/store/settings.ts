@@ -51,8 +51,8 @@ function fileAccessFromRecord(raw: unknown): FileAccessSettingsResult {
 
 /** ENOENT from a dangling settings/ancestor symlink is NOT first boot.
  * Find the nearest existing entry and verify its directory is usable. */
-function settingsAreAbsent(): boolean {
-	let candidate = SETTINGS_FILE;
+function settingsAreAbsent(file: string): boolean {
+	let candidate = file;
 	for (;;) {
 		try { fs.lstatSync(/* turbopackIgnore: true */ candidate); }
 		catch (error) {
@@ -62,7 +62,7 @@ function settingsAreAbsent(): boolean {
 			candidate = parent;
 			continue;
 		}
-		if (candidate === SETTINGS_FILE) return false;
+		if (candidate === file) return false;
 		try {
 			if (!fs.statSync(/* turbopackIgnore: true */ candidate).isDirectory()) return false;
 			fs.accessSync(/* turbopackIgnore: true */ candidate, fs.constants.R_OK | fs.constants.X_OK);
@@ -75,7 +75,7 @@ export function readFileAccessSettings(): FileAccessSettingsResult {
 	let raw: string;
 	try { raw = fs.readFileSync(SETTINGS_FILE, "utf-8"); }
 	catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT" && settingsAreAbsent()
+		return (error as NodeJS.ErrnoException).code === "ENOENT" && settingsAreAbsent(SETTINGS_FILE)
 			? { ok: true, settings: { restricted: false, folders: [] } }
 			: { ok: false, error: FILE_ACCESS_ERROR };
 	}
@@ -84,17 +84,26 @@ export function readFileAccessSettings(): FileAccessSettingsResult {
 }
 
 function pickShared(record: UserSettings | null): Partial<UserSettings> {
-	return Object.fromEntries(SHARED_PROVIDER_SECTIONS.flatMap((name) => record?.[name] === undefined ? [] : [[name, record[name]]]));
+	const shared: Partial<UserSettings> = Object.fromEntries(SHARED_PROVIDER_SECTIONS.flatMap((name) => record?.[name] === undefined ? [] : [[name, record[name]]]));
+	if (record?.dictation) {
+		const routing = { ...record.dictation };
+		delete routing.language;
+		if (Object.keys(routing).length) shared.dictation = routing;
+	}
+	return shared;
 }
 function withoutShared(record: UserSettings): UserSettings {
 	const local = { ...record };
 	for (const name of SHARED_PROVIDER_SECTIONS) delete local[name];
+	if (local.dictation?.language !== undefined) local.dictation = { language: local.dictation.language };
+	else delete local.dictation;
 	return local;
 }
-/** Provider sections from the shared file. Absent or corrupt means none set. */
-function readSharedSections(): Partial<UserSettings> {
-	try { return pickShared(sanitizeUserSettings(JSON.parse(fs.readFileSync(SHARED_PROVIDER_SETTINGS_FILE, "utf-8")))); }
-	catch { return {}; }
+
+function withShared(local: UserSettings, shared: Partial<UserSettings>): UserSettings {
+	const merged = { ...local, ...shared };
+	if (shared.dictation) merged.dictation = { ...shared.dictation, ...local.dictation };
+	return merged;
 }
 
 /** Validate the unsanitized routing choice: a genuinely absent engine is
@@ -116,20 +125,22 @@ type SettingsSnapshot = { settings: UserSettings | null; dictationRoutingValid: 
  * Keep the ordinary settings API's sanitized defaults, but report whether the
  * raw engine choice can safely determine audio routing. */
 export function readSettingsSnapshot(): SettingsSnapshot {
-	const local = readLocalSnapshot();
+	const local = readSnapshot(SETTINGS_FILE);
 	if (!providerConnection()) return local;
-	const shared = readSharedSections();
-	if (!local.settings && Object.keys(shared).length === 0) return local;
-	return { ...local, settings: { ...withoutShared(local.settings ?? { version: 1 }), ...shared } };
+	const primary = readSnapshot(SHARED_PROVIDER_SETTINGS_FILE);
+	const shared = pickShared(primary.settings);
+	const settings = !local.settings && Object.keys(shared).length === 0
+		? null
+		: withShared(withoutShared(local.settings ?? { version: 1 }), shared);
+	return { settings, dictationRoutingValid: primary.dictationRoutingValid };
 }
 
-/** This instance's own settings file. */
-function readLocalSnapshot(): SettingsSnapshot {
+function readSnapshot(file: string): SettingsSnapshot {
 	let raw: string;
 	try {
-		raw = fs.readFileSync(SETTINGS_FILE, "utf-8");
+		raw = fs.readFileSync(/* turbopackIgnore: true */ file, "utf-8");
 	} catch (error) {
-		return { settings: null, dictationRoutingValid: (error as NodeJS.ErrnoException).code === "ENOENT" && settingsAreAbsent() };
+		return { settings: null, dictationRoutingValid: (error as NodeJS.ErrnoException).code === "ENOENT" && settingsAreAbsent(file) };
 	}
 	let parsed: unknown;
 	try {
@@ -173,12 +184,12 @@ export function writeSettings(raw: unknown): UserSettings {
 	// Last, so a failed save never reaches the other instance.
 	if (role === "primary") {
 		const next = pickShared(settings);
-		if (JSON.stringify(next) !== JSON.stringify(readSharedSections())) {
+		if (JSON.stringify(next) !== JSON.stringify(pickShared(readSnapshot(SHARED_PROVIDER_SETTINGS_FILE).settings))) {
 			fs.mkdirSync(path.dirname(SHARED_PROVIDER_SETTINGS_FILE), { recursive: true });
 			writeFileAtomicSync(SHARED_PROVIDER_SETTINGS_FILE, JSON.stringify({ version: settings.version, ...next }, null, "\t"), { mode: 0o600 });
 		}
 	}
-	return role === "secondary" ? { ...local, ...readSharedSections() } : settings;
+	return role === "secondary" ? withShared(local, pickShared(readSnapshot(SHARED_PROVIDER_SETTINGS_FILE).settings)) : settings;
 }
 
 /** The typed adapter (core/ports.ts SettingsStore), for the composition root. */

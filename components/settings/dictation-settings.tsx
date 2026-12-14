@@ -144,7 +144,8 @@ export function ParakeetDictationSettings() {
 	</>;
 }
 
-export function CustomDictationSettings({ shown, expanded, onToggle, onFold }: {
+export function CustomDictationSettings({ shown, expanded, onToggle, onFold, readOnly }: {
+	readOnly?: boolean;
 	shown: boolean;
 	expanded: boolean;
 	onToggle: () => void;
@@ -226,6 +227,11 @@ export function CustomDictationSettings({ shown, expanded, onToggle, onFold }: {
 	// Returning no DOM while keeping this owner mounted preserves private
 	// drafts without leaving hidden credential fields or interaction targets.
 	if (!shown) return null;
+	if (readOnly) return <>
+		<SettingsRow label="Base URL"><span>{savedUrl || "Not configured"}</span></SettingsRow>
+		<SettingsRow label="Model"><span>{savedModel || "Not configured"}</span></SettingsRow>
+		<SettingsRow label="API Key"><span>{!savedUrl ? "Not set" : present === null ? error ?? "Checking…" : present ? "Configured" : "Not set"}</span></SettingsRow>
+	</>;
 	return <div>
 		<button ref={triggerRef} type="button" data-testid="dictation-custom-editor-toggle" aria-expanded={editing} onClick={onToggle}
 			className="flex w-full items-center justify-between gap-3 rounded-sm px-1 py-1.5 text-left text-xs transition-colors hover:bg-accent/50">

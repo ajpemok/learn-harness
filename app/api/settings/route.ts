@@ -16,7 +16,7 @@
  * with live legacy Deepgram key presence.
  */
 
-import { readSettingsSnapshot, fileAccessConfigurationError, keyValue } from "@/src/server";
+import { readSettingsSnapshot, fileAccessConfigurationError, keyValue, providersReadOnly } from "@/src/server";
 import { selectedDictationEngine } from "@/src/core";
 
 export const dynamic = "force-dynamic";
@@ -30,5 +30,5 @@ export async function GET() {
 	const dictationEngine = dictationRoutingValid
 		? selectedDictationEngine(settings?.dictation?.engine, Boolean(keyValue("DEEPGRAM_API_KEY")?.trim()))
 		: undefined;
-	return Response.json({ settings, dictationEngine, ...(fileAccessError ? { fileAccessError } : {}) }, { headers: { "Cache-Control": "no-store" } });
+	return Response.json({ settings, dictationEngine, ...(providersReadOnly() ? { providersReadOnly: true } : {}), ...(fileAccessError ? { fileAccessError } : {}) }, { headers: { "Cache-Control": "no-store" } });
 }

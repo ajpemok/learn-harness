@@ -648,8 +648,8 @@ export function KeysSection({
 			</fieldset>
 
 			<SettingsGroup label="Dictation" testid="group-dictation">
-				<DictationEngineSetting />
 				<fieldset disabled={readOnly} className="contents">
+				<DictationEngineSetting />
 				{DICTATION_KEY_ROWS.map(item => {
 					const status = item.engine === "deepgram" ? deepgram : statuses.find(value => value.id === item.id) ?? { id: item.id, info: null, present: false, masked: null, source: "none" as const, shadowedByEnv: false };
 					return <KeyTableRow key={item.row} visible={engine === item.engine}
@@ -659,11 +659,11 @@ export function KeysSection({
 						onCancel={() => foldDictationEditor(item.row)} onDelete={() => deleteKey(item.id)} testid={item.testid}
 					/>;
 				})}
-				</fieldset>
-				<CustomDictationSettings shown={engine === "custom"} expanded={openRow === CUSTOM_DICTATION_ROW}
+				<CustomDictationSettings readOnly={readOnly} shown={engine === "custom"} expanded={openRow === CUSTOM_DICTATION_ROW}
 					onToggle={() => toggleDictationEditor(CUSTOM_DICTATION_ROW)} onFold={() => foldDictationEditor(CUSTOM_DICTATION_ROW)} />
+				{engine === "groq" && <GroqDictationModelSetting />}
+				</fieldset>
 				{engine === "parakeet" ? <ParakeetDictationSettings /> : engine != null && <>
-					{engine === "groq" && <GroqDictationModelSetting />}
 					<DictationLanguageSetting />
 					{engine === "deepgram" && <p data-testid="dictation-setup-hint" className="px-1 text-[11px] leading-relaxed text-muted-foreground/70">
 						Create a <a href="https://console.deepgram.com/" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">Deepgram API key</a> with the Member role or higher, then add it above.

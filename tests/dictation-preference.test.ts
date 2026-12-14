@@ -3,6 +3,23 @@ import { test } from "node:test";
 import { createDictationLanguageStore } from "../components/dictation-preference.ts";
 import type { DictationSettings } from "../src/core/settings.ts";
 
+test("a secondary sends only its language and accepts the primary's latest engine", async () => {
+	let writes = 0;
+	const store = createDictationLanguageStore(async (_url, init) => {
+		if (init?.method === "PUT") {
+			writes++;
+			assert.deepEqual(JSON.parse(String(init.body)), { language: "fr" });
+			return Response.json({ settings: { version: 1, dictation: { engine: "groq", language: "fr" } } });
+		}
+		return Response.json({ providersReadOnly: true, settings: { version: 1, dictation: { engine: "custom", language: "en" } } });
+	});
+	await store.load();
+	assert.equal(await store.savePatch({ engine: "openai" }), false);
+	assert.equal(await store.save("fr"), true);
+	assert.equal(store.getSnapshot().selectedEngine, "groq");
+	assert.equal(writes, 1);
+});
+
 test("engine and language saves preserve the entire confirmed dictation section", async () => {
 	let section: DictationSettings = { engine: "custom", language: "en", customBaseUrl: "http://localhost:8000/v1", customModel: "speech" };
 	const store = createDictationLanguageStore(async (_url, init) => {

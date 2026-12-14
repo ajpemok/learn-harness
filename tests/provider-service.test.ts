@@ -252,6 +252,16 @@ test("two apps share sign-ins, keys and provider settings while lessons stay sep
 		assert.deepEqual((await primary.call<Record<string, unknown>>("settings")).claudeCode, { enabled: true });
 	});
 
+	await t.test("dictation follows the primary without copying either site's language", async () => {
+		await primary.call("write", { section: "dictation", value: { engine: "groq", language: "fr", groqModel: "whisper-large-v3" } });
+		const settings = await secondary.call<Record<string, unknown>>("settings");
+		assert.deepEqual(settings.dictation, { engine: "groq", groqModel: "whisper-large-v3" });
+		await secondary.call("write", { section: "dictation", value: { language: "pl" } });
+		await primary.call("write", { section: "dictation", value: { engine: "openai", language: "fr" } });
+		assert.deepEqual((await secondary.call<Record<string, unknown>>("settings")).dictation, { engine: "openai", language: "pl" });
+		assert.deepEqual((await primary.call<Record<string, unknown>>("settings")).dictation, { engine: "openai", language: "fr" });
+	});
+
 	await t.test("concurrent Claude turns reach only their own lesson's tools", async () => {
 		const results = await Promise.all([primary.call("claude", { answer: "AZ lesson" }), secondary.call("claude", { answer: "ML lesson" })]);
 		assert.deepEqual(results, [{ text: "AZ lesson" }, { text: "ML lesson" }]);
