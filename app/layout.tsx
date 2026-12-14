@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono, Source_Sans_3 } from "next/font/google";
 import { connection } from "next/server";
 import "katex/dist/katex.min.css";
@@ -16,7 +16,14 @@ import { readThemeBoot } from "@/src/server";
 const ui = JetBrains_Mono({ subsets: ["latin"], variable: "--font-jetbrains" });
 const prose = Source_Sans_3({ subsets: ["latin"], variable: "--font-sans3" });
 
+export const viewport: Viewport = {
+	viewportFit: "cover",
+	interactiveWidget: "resizes-content",
+	themeColor: "#141414",
+};
+
 export const metadata: Metadata = {
+	icons: { apple: "/icons/apple-touch-icon.png" },
 	title: "Learn Harness",
 	description: "Learn through lessons, questions and practice. Keep a knowledge graph of the material you cover.",
 };
