@@ -101,6 +101,6 @@ describe("chat server render (React development build)", () => {
 			assistant("think", [{ type: "thinking", thinking: "A real reasoning block" }, { type: "toolCall", id: "call-read", name: "read", arguments: {} }], "toolUse"),
 		]);
 		assert.deepEqual(stepsInOrder(html), ["query_sessions", "grep_sessions", 'data-slot="separator"', "read"]);
-		assert.match(html, /AGENT’S THINKING/);
+		assert.match(html, /Agent&#x27;s Thinking/);
 	});
 });
