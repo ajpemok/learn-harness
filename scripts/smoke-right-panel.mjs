@@ -134,7 +134,7 @@ export function activate(ctx) {
 		return request.continue();
 	});
 	const visible = selector => page.waitForSelector(selector, { visible: true });
-	const click = async selector => { await visible(selector); await page.click(selector); };
+	const click = async selector => { await visible(selector); await page.locator(selector).click(); };
 	const goto = route => page.goto(origin + route, { waitUntil: "domcontentloaded", timeout: 120_000 });
 	const panel = "[data-right-panel]:not([hidden])", action = '[aria-label="UI Showcase panel"]', helper = '[data-testid="side-thread-input"]';
 	const moreActions = '[data-testid="plugin-top-bar-actions"] button[aria-label="More plugin actions"]';
@@ -475,6 +475,7 @@ export function activate(ctx) {
 	assert.deepEqual(await ringPresentation(), shownCard);
 	const beforeModal = await page.evaluate(coverageGeometry);
 	// Programmatic opens model host layer changes, not outside pointer dismissal.
+	await visible('[aria-label="Panel proof modal"]');
 	const ringModal = '[aria-modal="true"][aria-label="Panel proof modal"]';
 	await page.$eval('[aria-label="Panel proof modal"]', button => button.click()); await visible(ringModal); await paint();
 	assert.deepEqual(await ringPresentation(), parkedCard);
@@ -772,7 +773,7 @@ export function activate(ctx) {
 		document.documentElement.classList.add('lh-electron');
 		document.documentElement.dataset.lhPlatform = 'darwin';
 	});
-	const search = '[aria-label="Search nodes"]';
+	const search = '[aria-label="Search Nodes"]';
 	await visible(search);
 	await delay(250); // The synthetic gutter animates in with the toggle's margin.
 	const searchWins = await triggerHits(search);
@@ -782,7 +783,7 @@ export function activate(ctx) {
 		delete document.documentElement.dataset.lhPlatform;
 	});
 	await page.setViewport({ width: 1440, height: 900 });
-	await click('[aria-label="Open sidebar"]');
+	await click('[aria-label="Open Sidebar"]');
 	await clickPanelAction(); await check('Graph split');
 	await click(folderFilter); await visible(filterPanel);
 	// Open without pointerdown so the filter panel isn't already dismissed
@@ -1174,7 +1175,8 @@ export function activate(ctx) {
 	const reading = '[aria-label="Saved reading draft"]', docked = '[data-testid="side-thread-panel"]';
 	await click('[aria-label="Remembered panels"]'); await visible(reading);
 	await click('[data-testid="side-conversation-button"]'); await visible(helper);
-	await click('[aria-label="Dock side conversation"]'); await visible(docked);
+	// The earlier Pin choice applies to this new session too.
+	await visible(docked);
 	assert.equal(await activeTitle(), 'Side question');
 	const savedPracticeSelection = () => page.evaluate(() => {
 		const { active, recent } = JSON.parse(localStorage.getItem('lh:right-panel-layout')).views.find(view => view.key[1] === 'chat_panel_practice').layout;
