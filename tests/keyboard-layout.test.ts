@@ -99,6 +99,8 @@ describe("browser defaults for the chords browsers keep", () => {
 		assert.equal(actionForBinding("alt+t"), "toggle-user-thinking");
 		assert.equal(actionForBinding("mod+n"), undefined);
 		assert.equal(actionForBinding("mod+t"), undefined);
+		assert.equal(actionForBinding("mod+w"), undefined);
+		assert.equal(actionForBinding("alt+w"), "close-right-panel-tab");
 	}));
 
 	it("macOS Option+T reports † on KeyT and still toggles your thinking", () => inRuntime(undefined, () => {
@@ -131,8 +133,8 @@ describe("browser defaults for the chords browsers keep", () => {
 		assert.equal(defaultBinding(def), "mod+n");
 	});
 
-	it("only the two blocked chords carry a browser default", () => {
+	it("only the three blocked chords carry a browser default", () => {
 		const withBrowser = KEYBOARD_ACTIONS.filter(action => action.browserBinding).map(action => action.id);
-		assert.deepEqual(withBrowser, ["new-session", "toggle-user-thinking"]);
+		assert.deepEqual(withBrowser, ["close-right-panel-tab", "new-session", "toggle-user-thinking"]);
 	});
 });
