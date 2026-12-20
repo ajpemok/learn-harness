@@ -47,9 +47,9 @@ export function proberGraphTools(ctx: GraphToolContext): Record<string, AgentToo
 			name: "list_sessions",
 			label: "list_sessions",
 			description:
-				"List the sessions of the learner's persistent knowledge graph — every chat or file of imported notes that ever contributed a proposition, most recent first. The map is organised into clusters by session (propositions grouped by the session they were first learned in), and session names are those clusters' labels. " +
+				"List the sessions of the learner's persistent knowledge graph including every chat or file of imported notes that ever contributed a proposition, most recent first. The graph groups propositions by the session where they first appeared. Each group takes its session's name. " +
 				"Each line: the session's name, kind (chat/file), how many propositions were born in it, its dates, and its id — use that id with list_propositions. " +
-				"Reading this first shows what he has already covered and when, before you probe anything.",
+				"This index gives a compact overview of coverage, not learner understanding.",
 			parameters: listSessionsInput,
 			execute: serverExecute("list_sessions", listSessionsInput, async (): Promise<string> => {
 				const sessions = graphSessionIndex(deps);
@@ -65,8 +65,8 @@ export function proberGraphTools(ctx: GraphToolContext): Record<string, AgentToo
 			name: "list_propositions",
 			label: "list_propositions",
 			description:
-				"List the propositions BORN in one session of the knowledge graph — what was covered there. " +
-				"Names only — no statement text, no session contents (owner ruling 2026-09-23: the map's ORGANIZATION is your business, its prose is not).",
+				"List the propositions first recorded in the knowledge graph from that source. " +
+				"Return names only. Omit statement text, full transcripts and records of learner mastery.",
 			parameters: listPropositionsInput,
 			execute: serverExecute("list_propositions", listPropositionsInput, async ({ session }): Promise<string> => {
 				const propositions = graphSessionPropositions(deps, session);
