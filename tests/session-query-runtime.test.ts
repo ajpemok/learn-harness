@@ -111,3 +111,17 @@ test("explicit cancellation kills an in-flight grep and leaves later searches us
 	await cancelled;
 	assert.equal((await runSessionGrep(records, { pattern: "!", literal: true })).hits.length, 1);
 });
+
+test("shutdown cancels the active worker and refuses further searches and queries", { timeout: 5000 }, async () => {
+	const loading = Promise.withResolvers<void>();
+	async function* waiting(signal: AbortSignal): AsyncGenerator<SessionSqlBatch> {
+		loading.resolve();
+		await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+	}
+	const running = runSessionSql(setup, waiting, "SELECT 1");
+	await Promise.race([loading.promise, running]);
+	process.emit("SIGTERM", "SIGTERM");
+	await assert.rejects(running, /cancelled/);
+	await assert.rejects(ask("SELECT 1"), /shutting down/);
+	await assert.rejects(runSessionGrep(async function* () {}, slowRegex), /shutting down/);
+});

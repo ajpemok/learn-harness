@@ -1,5 +1,6 @@
 import { fork } from "node:child_process";
 import path from "node:path";
+import { onServerShutdown, serverIsShuttingDown } from "../shutdown.ts";
 import type { SessionEvidence, SessionGrepInput, SessionGrepResult, SessionQueryCoverage, SessionQueryResult } from "../../core/session-evidence.ts";
 
 // Setup and batches are internal, not tool arguments. Both operations share
@@ -55,11 +56,14 @@ async function runEvidenceWorker<Result>(
 	deadlineMs = DEADLINE_MS,
 ): Promise<Result> {
 	const operation = initialize.type === "initialize_grep" ? "Session search" : "Session query";
+	if (serverIsShuttingDown()) throw new Error("The server is shutting down.");
 	if (signal?.aborted) throw new Error(`${operation} cancelled`);
 	if (state.__lhSessionSqlBusy) throw new Error("Another session query is already running");
 	state.__lhSessionSqlBusy = true;
 	const deadline = AbortSignal.timeout(deadlineMs);
-	const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+	const shutdown = new AbortController();
+	const unregister = onServerShutdown(() => shutdown.abort());
+	const bounded = AbortSignal.any([deadline, shutdown.signal, ...(signal ? [signal] : [])]);
 	const stopped = () => new Error(`${operation} ${deadline.aborted ? "timed out" : "cancelled"}`);
 	const crashed = () => new Error(`${operation} process stopped unexpectedly`);
 	try {
@@ -127,6 +131,7 @@ async function runEvidenceWorker<Result>(
 			await closed;
 		}
 	} finally {
+		unregister();
 		state.__lhSessionSqlBusy = false;
 	}
 }
