@@ -85,6 +85,12 @@ const ops = {
 	key: () => process.env.TAVILY_API_KEY ?? null,
 	write: ({ section, value }) => settings.writeSettings({ ...(settings.readSettings() ?? { version: 1 }), [section]: value }),
 	settings: () => settings.readSettings(),
+	async evidence() {
+		const { querySavedSessions, grepSavedSessions } = await import(url("src/server/session-query/evidence.ts"));
+		const query = await querySavedSessions("SELECT session_id FROM sessions");
+		const grep = await grepSavedSessions({ pattern: "fixture lesson", literal: true });
+		return { rows: query.rows, matches: grep.hits.map(hit => hit.session_id) };
+	},
 	async claude({ answer }) {
 		const tool = { name: "lesson", description: "Lesson tool", parameters: { type: "object", properties: {} } };
 		const context = (...extra) => normalizeContext({ systemPrompt: "Teach", tools: [tool], messages: [{ role: "user", content: "Go", timestamp: 1 }, ...extra] });
@@ -262,11 +268,30 @@ test("two apps share sign-ins, keys and provider settings while lessons stay sep
 		assert.deepEqual((await primary.call<Record<string, unknown>>("settings")).dictation, { engine: "openai", language: "fr" });
 	});
 
+	await t.test("each app can search and query only its own saved sessions", async () => {
+		for (const [app, id] of [[primary, "primary"], [secondary, "secondary"]] as const) {
+			const chats = path.join(app.home, "state", "chats");
+			await fs.mkdir(chats, { recursive: true });
+			const now = new Date().toISOString();
+			await fs.writeFile(path.join(chats, id + ".json"), JSON.stringify({
+				id, title: id, createdAt: now, updatedAt: now,
+				messages: [{ id: "opening", role: "user", content: id + " fixture lesson", timestamp: Date.now() }],
+			}));
+		}
+		assert.deepEqual(await Promise.all([primary.call("evidence"), secondary.call("evidence")]), [
+			{ rows: [["primary"]], matches: ["primary"] },
+			{ rows: [["secondary"]], matches: ["secondary"] },
+		]);
+	});
+
 	await t.test("concurrent Claude turns reach only their own lesson's tools", async () => {
 		const results = await Promise.all([primary.call("claude", { answer: "AZ lesson" }), secondary.call("claude", { answer: "ML lesson" })]);
 		assert.deepEqual(results, [{ text: "AZ lesson" }, { text: "ML lesson" }]);
 		assert.equal(launches.length, 2);
-		for (const args of launches) assert.equal(args[args.indexOf("--tools") + 1], "");
+		for (const args of launches) {
+			assert.equal(args[args.indexOf("--tools") + 1], "");
+			assert.equal(args[args.indexOf("--permission-mode") + 1], "default");
+		}
 	});
 
 	await t.test("losing the service disconnects both apps; a restart restores them", async () => {
