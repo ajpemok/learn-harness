@@ -93,7 +93,7 @@ describe("keyboard rebind shares layout normalization with dispatch", () => {
 
 	for (const [id, label, defaultBinding] of [
 		["toggle-right-panel", "Toggle Right Panel", "mod+shift+b"],
-		["close-right-panel-tab", "Close Right Panel Tab", "mod+w"],
+		["close-right-panel-tab", "Close Right Panel Tab", "alt+w"],
 	] as const) it(`${label} rebinds and resets like other core actions`, async () => {
 		const host = await mount();
 		const row = host.querySelector(`[data-testid="kbd-row-${id}"]`)!;
@@ -237,6 +237,8 @@ describe("the browser note in Settings > Keyboard", () => {
 		try {
 			const host = await mount();
 			assert.equal(note(host), null);
+			assert.equal(actionForBinding("mod+w"), "close-right-panel-tab");
+			assert.equal(actionForBinding("alt+w"), undefined);
 		} finally { Reflect.deleteProperty(window, "lh"); }
 	});
 });

@@ -71,7 +71,7 @@ export const KEYBOARD_ACTIONS: readonly KeyActionDef[] = [
 	{ id: "cycle-thinking", label: "Cycle Thinking Level", scope: "global", binding: "shift+tab" },
 	{ id: "toggle-sidebar", label: "Toggle Sessions Sidebar", scope: "global", binding: "mod+b" },
 	{ id: "toggle-right-panel", label: "Toggle Right Panel", scope: "global", binding: "mod+shift+b" },
-	{ id: "close-right-panel-tab", label: "Close Right Panel Tab", scope: "right-panel", binding: "mod+w" },
+	{ id: "close-right-panel-tab", label: "Close Right Panel Tab", scope: "right-panel", binding: "mod+w", browserBinding: "alt+w" },
 	{ id: "sessions-search", label: "Search Sessions", scope: "global", binding: "mod+shift+f" },
 	// (The Alt+↑/↓/↵ session cycle was RETIRED, owner 2026-10-10: barely
 	// used, felt laggy. Session navigation lives IN the search now — ↑/↓

@@ -146,7 +146,7 @@ it("the cheat sheet lists right-panel defaults, Toggle all Why and unbound core 
 	const keyFor = (label: string) => [...document.querySelectorAll("[data-testid='cheat-sheet'] div")]
 		.find(row => row.firstElementChild?.textContent === label)?.querySelector("kbd")?.textContent;
 	assert.equal(keyFor("Toggle Right Panel"), formatBinding("mod+shift+b"));
-	assert.equal(keyFor("Close Right Panel Tab"), formatBinding("mod+w"));
+	assert.equal(keyFor("Close Right Panel Tab"), formatBinding("alt+w"));
 	assert.equal(keyFor("Toggle all Why"), formatBinding("alt+y"));
 	assert.equal(keyFor("Toggle all agent thinking"), "Unbound");
 });
@@ -564,7 +564,7 @@ it("the right-panel toggle preserves entries, moves focus like Hide/Show, and ig
 	const toggle = (target: HTMLElement, mods: { metaKey?: boolean; ctrlKey?: boolean } = { metaKey: true }, repeat = false) => f.key(target, "B", { shiftKey: true, repeat, ...mods });
 	try {
 		get("outside").focus();
-		assert.equal((await toggle(get("outside"))).defaultPrevented, false);
+		assert.equal((await toggle(get("outside"))).defaultPrevented, true, "claim the browser chord even with no tabs");
 		assert.equal(state.getSnapshot().visible, false);
 		state.add({ id: "entry", title: "Entry", root: get("entry"), opener: get("outside"), close() { assert.fail("Hide is not Close"); } });
 		get("draft").focus();
@@ -587,7 +587,7 @@ it("the right-panel toggle preserves entries, moves focus like Hide/Show, and ig
 	} finally { unbindReveal(); lifetime.abort(); }
 });
 
-it("Mod+W claims only an eligible right-panel tab and returns focus through the entry's close action", async () => {
+it("Alt+W claims only an eligible right-panel tab and returns focus through the entry's close action", async () => {
 	const f = fixture(), lifetime = new AbortController(), closed: string[] = [];
 	await f.render(<><Shortcuts /><div data-page-frame="" data-testid="frame">
 		<main data-page-main-body="" data-testid="main"><input data-testid="outside" /></main>
@@ -599,7 +599,7 @@ it("Mod+W claims only an eligible right-panel tab and returns focus through the 
 	</div></>);
 	const state = registerSurfaceBoundary(get("main"), lifetime.signal, f.controller(), get("frame"), get("panel")).rightPanel!;
 	for (const id of ["first", "second"]) state.add({ id, title: id, root: get(id), opener: get("outside"), close() { closed.push(id); state.remove(id); } });
-	const press = async (id: string, mods: { metaKey?: boolean; ctrlKey?: boolean; repeat?: boolean } = { ctrlKey: true }) => {
+	const press = async (id: string, mods: { metaKey?: boolean; altKey?: boolean; repeat?: boolean } = { altKey: true }) => {
 		get(id).focus();
 		return f.key(get(id), "w", mods);
 	};
@@ -607,28 +607,29 @@ it("Mod+W claims only an eligible right-panel tab and returns focus through the 
 		assert.equal((await press("outside")).defaultPrevented, false, "outside the panel a native Close accelerator remains unclaimed");
 		assert.equal((await press("inactive")).defaultPrevented, false, "an inactive entry cannot close the active one");
 		get("outside").focus();
-		assert.equal((await f.key(get("editor"), "w", { ctrlKey: true })).defaultPrevented, false, "an event target alone is not focus");
+		assert.equal((await f.key(get("editor"), "w", { altKey: true })).defaultPrevented, false, "an event target alone is not focus");
 		assert.deepEqual(closed, []);
+		assert.equal((await f.key(get("editor"), "w", { ctrlKey: true })).defaultPrevented, false);
 		assert.equal((await press("editor")).defaultPrevented, true);
 		assert.deepEqual(closed, ["second"]);
 		assert.equal(f.focus(), get("first"));
-		assert.equal((await press("first", { ctrlKey: true, repeat: true })).defaultPrevented, true);
+		assert.equal((await press("first", { altKey: true, repeat: true })).defaultPrevented, true);
 		assert.deepEqual(closed, ["second"], "holding the chord must not close the next tab");
-		assert.equal((await press("tab", { metaKey: true })).defaultPrevented, true);
+		assert.equal((await press("tab", { altKey: true })).defaultPrevented, true);
 		assert.deepEqual(closed, ["second", "first"]);
 		assert.equal(f.focus(), get("outside"));
 		assert.equal((await press("outside")).defaultPrevented, false);
 	} finally { lifetime.abort(); }
 });
 
-it("a held Ctrl+W stays claimed after the last right-panel tab closes, until release, blur or a new press", async () => {
+it("a held Alt+W stays claimed after the last right-panel tab closes, until release, blur or a new press", async () => {
 	const f = fixture(), lifetime = new AbortController();
 	await f.render(<><Shortcuts /><div data-page-frame="" data-testid="frame">
 		<main data-page-main-body="" data-testid="main"><input data-testid="outside" /></main>
 		<aside data-right-panel="" data-testid="panel"><div data-right-panel-entry="" data-testid="entry" tabIndex={-1}><textarea data-testid="editor" /></div></aside>
 	</div></>);
 	const state = registerSurfaceBoundary(get("main"), lifetime.signal, f.controller(), get("frame"), get("panel")).rightPanel!;
-	const press = (repeat = false) => f.key(f.focus(), "w", { code: "KeyW", ctrlKey: true, repeat });
+	const press = (repeat = false) => f.key(f.focus(), "w", { code: "KeyW", altKey: true, repeat });
 	const release = (key: string, code: string) => {
 		get("outside").dispatchEvent(Object.assign(new window.Event("keyup", { bubbles: true }), { key, code }));
 	};
@@ -637,7 +638,7 @@ it("a held Ctrl+W stays claimed after the last right-panel tab closes, until rel
 	try {
 		for (const [end, finish] of [
 			["W keyup", () => release("w", "KeyW")],
-			["modifier keyup", () => release("Control", "ControlLeft")],
+			["modifier keyup", () => release("Alt", "AltLeft")],
 			["window blur", () => window.dispatchEvent(new window.Event("blur"))],
 			["new keydown", async () => assert.equal((await press()).defaultPrevented, false)],
 			["new composing keydown", async () => assert.equal((await f.key(f.focus(), "Process", { code: "KeyW", isComposing: true })).defaultPrevented, false)],
@@ -653,7 +654,7 @@ it("a held Ctrl+W stays claimed after the last right-panel tab closes, until rel
 				["Process", "Process", {}],
 			] as const) {
 				const before = outsideKeydowns;
-				const repeat = await f.key(f.focus(), key, { code: "KeyW", ctrlKey: true, repeat: true, ...flags });
+				const repeat = await f.key(f.focus(), key, { code: "KeyW", altKey: true, repeat: true, ...flags });
 				assert.equal(repeat.defaultPrevented, false, `${label} repeat must stay uncanceled`);
 				assert.equal(outsideKeydowns, before + 1, `${label} repeat must reach the focused leaf`);
 			}

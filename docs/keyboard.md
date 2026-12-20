@@ -14,7 +14,7 @@ in-app cheat sheet. See [Getting started](getting-started.md) for setup.
 | Cycle thinking level | Shift+Tab |
 | Toggle sessions sidebar | Mod+B |
 | Toggle right panel | Mod+Shift+B |
-| Close right panel tab | Mod+W (while focused in a right-panel tab) |
+| Close right panel tab | Alt+W in a browser, Mod+W in the desktop app |
 | Search sessions | Mod+Shift+F |
 | Graph view | Mod+G |
 | New session | Mod+N; Mod+Shift+O in a browser |
@@ -35,7 +35,7 @@ AltGr on Windows types its character and fires no shortcut.
 
 Surface-specific actions require their surface to be mounted. Bare shortcuts
 such as **?** and **F2** do not fire while typing; modifier shortcuts still do.
-Every registered shortcut pressed with Ctrl, ⌘ or Alt claims the event, so the
+Except for Close Right Panel Tab, every registered shortcut pressed with Ctrl, ⌘ or Alt claims the event, so the
 browser's own action for that chord does not also run. This holds when no
 mounted surface answers the action. Bare keys and Shift+Tab keep their own
 handling, and a chord with no registered action stays with the browser.
@@ -64,12 +64,9 @@ Tab and Esc also have dedicated handling outside ordinary registry dispatch.
 **Mod+Shift+B** uses the right panel's Hide/Show controls. It keeps open tabs
 and their drafts and does nothing if there are no tabs.
 
-**Mod+W** closes the active right-panel tab, just like its X, when keyboard
-focus is in the tab strip or the active tab's content (including an editor or
-side-question composer). A new press elsewhere leaves the existing window
-shortcut alone.
-Chrome reserves **Mod+W** for closing the browser tab; use the right-panel tab's
-X or rebind the action to an available chord in **Settings → Keyboard**.
+**Alt+W** in a browser or **Mod+W** in the desktop app closes the active tab
+when focus is in the tab strip or the active tab, including its editor or
+side question composer. Outside the panel the app leaves the shortcut alone.
 
 ## Keyboard layouts
 

@@ -116,7 +116,7 @@ test("Settings rebinds, clears and resets plugin overrides in the existing keyma
 test("saved plugin bindings to right-panel shortcuts display the existing core conflict", async () => {
 	const f = await domFixture(true);
 	try {
-		await act(async () => saveOverrides({ "plugin:fixture:draw": "mod+shift+b", "plugin:fixture:library": "mod+w" }));
+		await act(async () => saveOverrides({ "plugin:fixture:draw": "mod+shift+b", "plugin:fixture:library": "alt+w" }));
 		const row = (id: string) => f.document.querySelector(`[data-testid='kbd-row-plugin:fixture:${id}']`)!.textContent;
 		assert.match(row("draw")!, /Inactive:.*core shortcut.*Toggle Right Panel/);
 		assert.match(row("library")!, /Inactive:.*core shortcut.*Close Right Panel Tab/);
