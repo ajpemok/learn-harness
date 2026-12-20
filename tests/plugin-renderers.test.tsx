@@ -121,7 +121,7 @@ describe("shared Markdown renderer dispatch", () => {
 				await h.render(<MessageResponse>{markdown}</MessageResponse>);
 				assert.deepEqual(seen, [expected]);
 				const mount = document.querySelector("[data-plugin-renderer]")!;
-				const copy = document.querySelector<HTMLButtonElement>('[aria-label="Copy source"]');
+				const copy = document.querySelector<HTMLButtonElement>('[aria-label="Copy Source"]');
 				assert.ok(copy);
 				assert.equal(mount.textContent, "Rendered by the plugin");
 				assert.ok(!mount.contains(copy), "the plugin does not own the host's copy action");

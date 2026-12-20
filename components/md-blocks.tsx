@@ -277,7 +277,7 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps & { pass
 		</div>
 	);
 	return displayOnly || passive ? fallback : <PluginCodeBlock language={language} source={source} meta={meta} incomplete={incomplete} fallback={fallback}
-		getMarkdown={getFence} corner={<CopyCorner getText={getFence} label="Copy source" />} />;
+		getMarkdown={getFence} corner={<CopyCorner getText={getFence} label="Copy Source" />} />;
 }
 
 // ─── Key-idea callouts (the Streamdown `blockquote` override) ────────────────

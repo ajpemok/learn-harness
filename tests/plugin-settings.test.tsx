@@ -194,7 +194,7 @@ it("dedicated plugin settings pages cover schema/custom/empty/loading/error, dee
 		const browse = '[data-testid="section-plugins"] button[aria-haspopup="dialog"]';
 		const dialog = '[data-testid="community-plugin-browser"]';
 		const search = `${dialog} input[type="search"]`;
-		const sort = `${dialog} button[aria-label="Sort plugins"]`;
+		const sort = `${dialog} button[aria-label="Sort Plugins"]`;
 		const cards = `${dialog} button[aria-label^="Open "]`;
 		const cardOrder = () => [...document.querySelectorAll(cards)].map(button => button.getAttribute("aria-label")!.slice(5));
 		const sortTrigger = () => {
@@ -261,7 +261,7 @@ it("dedicated plugin settings pages cover schema/custom/empty/loading/error, dee
 		});
 		assert.ok(document.querySelector(credit)?.classList.contains("mt-auto"));
 		const byDownload = ["Popular", "Synthetic", "One download", "ZZ Backend", "ZZ Backend", "Alpha unknown", "ZZZ Managed"];
-		assert.equal(sortTrigger().firstElementChild?.textContent, "Most downloaded");
+		assert.equal(sortTrigger().firstElementChild?.textContent, "Most Downloaded");
 		assert.deepEqual(cardOrder(), byDownload);
 		const unknownCard = `${dialog} [aria-label="Open Alpha unknown"]`;
 		assert.equal(document.querySelector(unknownCard)?.hasAttribute("aria-describedby"), false);
@@ -312,7 +312,7 @@ it("dedicated plugin settings pages cover schema/custom/empty/loading/error, dee
 			await key("Tab", backwards); assert.equal(openMenu.isConnected, false);
 			assert.equal(document.activeElement, sortTrigger(), "Tab dismisses Sort and returns to its trigger");
 		}
-		assert.equal(sortTrigger().getAttribute("aria-label"), "Sort plugins");
+		assert.equal(sortTrigger().getAttribute("aria-label"), "Sort Plugins");
 		assert.equal(sortTrigger().getAttribute("aria-description"), null, "the visible choice is not also an accessible description");
 		assert.equal(sortTrigger().getAttribute("aria-describedby"), null);
 		await setSort("name");
@@ -414,7 +414,7 @@ it("dedicated plugin settings pages cover schema/custom/empty/loading/error, dee
 		assert.match(page()!.textContent!, /Could not install Synthetic: Community plugins are off/);
 		await toggleMode(); await click(browse);
 		assert.equal(catalogReads, 2);
-		assert.equal(sortTrigger().firstElementChild?.textContent, "Most downloaded", "sort resets when Browse reopens");
+		assert.equal(sortTrigger().firstElementChild?.textContent, "Most Downloaded", "sort resets when Browse reopens");
 		assert.deepEqual(cardOrder(), byDownload);
 		communityEnabled = false;
 		await act(async () => { await owner.manager.reload(); });

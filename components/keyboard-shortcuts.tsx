@@ -254,7 +254,7 @@ function CheatSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
 	const scopes = ["global", "right-panel", "chat", "graph"] as const;
 	const scopeLabels: Record<(typeof scopes)[number], string> = {
 		global: "Global",
-		"right-panel": "Right panel",
+		"right-panel": "Right Panel",
 		chat: "Chat",
 		graph: "Graph view",
 	};

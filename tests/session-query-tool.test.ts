@@ -94,8 +94,8 @@ test("a fresh prober can retrieve both attempts, distinguish prior cues and pose
 	assert.deepEqual((await grepSavedSessions({ pattern: "seconds cancel", session_id: newSession.id })).hits, []);
 });
 
-const currentEvidence = /## Coverage and current understanding/;
-const savedEvidence = /## Evidence from saved sessions|query_sessions|grep_sessions/;
+const currentEvidence = /## Coverage and Current Understanding/;
+const savedEvidence = /## Evidence From Saved Sessions|query_sessions|grep_sessions/;
 const memoryTools = ["query_sessions", "grep_sessions"];
 
 test("all main agents keep current-evidence doctrine and gate both memory tools and their guidance through one switch", () => {
@@ -114,7 +114,7 @@ test("all main agents keep current-evidence doctrine and gate both memory tools 
 			assert.match(agent.state.systemPrompt, currentEvidence);
 			if (enabled === false) assert.doesNotMatch(agent.state.systemPrompt, savedEvidence);
 			else {
-				assert.match(agent.state.systemPrompt, /## Evidence from saved sessions/);
+				assert.match(agent.state.systemPrompt, /## Evidence From Saved Sessions/);
 				assert.match(agent.state.systemPrompt, /`grep_sessions` finds where a term or phrase appears/);
 				assert.match(agent.state.systemPrompt, /`query_sessions` can read those locations in context/);
 			}

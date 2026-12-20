@@ -317,7 +317,7 @@ describe("composeInstructions: override honoring + the byte-identical source pat
 			for (const kind of ["teacher", "prober", "practice"] as const) {
 				const active = composeInstructions(kind, { [segment]: true }, true);
 				assert.ok(active.includes(text));
-				assert.doesNotMatch(active, /## Evidence from saved sessions/);
+				assert.doesNotMatch(active, /## Evidence From Saved Sessions/);
 				assert.equal(composeInstructions(kind, { [segment]: true }), composeInstructions(kind));
 			}
 		} finally { promptOverrides.deleteOverride(segment); }

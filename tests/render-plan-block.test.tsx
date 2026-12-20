@@ -359,9 +359,9 @@ describe("plan popup (live derivation)", () => {
 
 	it("links nodes to teaching steps without treating dependency edges as navigation", () => {
 		const html = renderToStaticMarkup(<PlanPopup messages={messages()} onClose={() => {}} nodeLink={id =>
-			id === "a" ? { href: "#message-step", label: "Go to teaching step" } : undefined} />);
+			id === "a" ? { href: "#message-step", label: "Go to Teaching Step" } : undefined} />);
 		assert.match(html, /role="group" aria-label="Plan Diagram"/);
-		assert.match(html, /<a href="#message-step" aria-label="Alpha node: Go to teaching step"[^>]*><g[^>]*data-testid="plan-node-a"/);
+		assert.match(html, /<a href="#message-step" aria-label="Alpha node: Go to Teaching Step"[^>]*><g[^>]*data-testid="plan-node-a"/);
 		assert.equal(html.match(/<a href=/g)?.length, 1);
 		assert.match(html, /data-testid="plan-node-a"[^>]*><rect[^>]*group-hover\/plan-node:fill-accent[^>]*group-focus-visible\/plan-node:stroke-ring/);
 		assert.doesNotMatch(html, /underline|decoration-dotted/);

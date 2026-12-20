@@ -809,13 +809,13 @@ export function AgentSection({
 					);
 				})()}
 				<SettingsRow
-					label="Session tools"
+					label="Session Tools"
 					hint="Lets the main session agent search and query saved learning sessions."
 					testid="session-tools-row"
 				>
 					<Toggle
 						checked={agent?.tools?.[QUERY_SESSIONS_TOOL] ?? true}
-						label="Session tools"
+						label="Session Tools"
 						onChange={(on) => onSectionChange(composeTool(agent, QUERY_SESSIONS_TOOL, on))}
 					/>
 				</SettingsRow>

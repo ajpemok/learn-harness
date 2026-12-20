@@ -107,7 +107,7 @@ it("pans from a linked Plan node without following the click at the end of the d
 	function LinkedPlan() {
 		const [open, setOpen] = useState(true);
 		return open && <PlanPopup messages={messages} onClose={() => setOpen(false)}
-			nodeLink={() => ({ href, label: "Go to teaching step" })}
+			nodeLink={() => ({ href, label: "Go to Teaching Step" })}
 			onFollowNode={target => { followed = target; setOpen(false); }} />;
 	}
 	await mount(<LinkedPlan />);

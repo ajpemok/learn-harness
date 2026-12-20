@@ -114,7 +114,7 @@ export function CommunityPluginBrowser({ onClose, onInstall, onUninstall, onOpen
 					<input ref={searchRef} type="search" aria-label="Search plugins" placeholder="Search plugins…" spellCheck={false} value={query} onChange={event => setQuery(event.target.value)}
 						className="h-8 w-full rounded-lg border border-border bg-background pr-2 pl-8 text-xs outline-none placeholder:text-muted-foreground focus:border-ring" />
 				</div>
-				<ThinSelect ariaLabel="Sort plugins" value={sort} options={[{ value: "name", label: "A–Z" }, { value: "downloads", label: "Most downloaded" }]} onChange={setSort}
+				<ThinSelect ariaLabel="Sort Plugins" value={sort} options={[{ value: "name", label: "A–Z" }, { value: "downloads", label: "Most Downloaded" }]} onChange={setSort}
 					className="order-last col-span-2 @xs/catalog-list:order-none @xs/catalog-list:col-span-1" />
 				{selected ? <Button type="button" variant="ghost" size="icon-xs" aria-label="Back to catalog" title="Back to catalog" className="size-7 shrink-0 rounded-sm text-muted-foreground hover:text-foreground" onClick={back}><PanelRightClose aria-hidden="true" className="size-4" /></Button> : <CloseBrowse onClose={onClose} />}
 			</div>
