@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { WRITING_GUIDANCE, withWritingGuidance, withWritingContext } from "../src/agent/writing-guidance.ts";
+import { createAppAgent } from "../src/agent/app-agent.ts";
+import { modelFromAntigravityOffer } from "../src/agent/antigravity/catalog.ts";
+import { rejectAntigravityStream } from "../src/agent/antigravity/provider.ts";
 import { composeInstructions } from "../src/agent/teacher-agent.ts";
 import { piEngineForSpec, piModels } from "../src/agent/models.ts";
 import { createFauxCore, getCurrentSystemPrompt, normalizeContext, type TranscriptContext } from "@earendil-works/pi-ai";
@@ -19,6 +22,14 @@ test("conversation prompts include the shared policy in context-budget estimates
 	for (const kind of ["prober", "teacher", "practice"] as const) {
 		const instructions = composeInstructions(kind);
 		assert.equal(instructions.split(WRITING_GUIDANCE).length, 2);
+	}
+});
+
+test("native ACP adds writing guidance once to helper and conversation instructions", () => {
+	const model = modelFromAntigravityOffer({ id: "fixture", name: "Fixture" });
+	for (const systemPrompt of ["Answer a side question.", composeInstructions("teacher", undefined, true)]) {
+		const agent = createAppAgent({ initialState: { model, systemPrompt }, streamFn: rejectAntigravityStream });
+		assert.equal(agent.state.systemPrompt, withWritingGuidance(systemPrompt));
 	}
 });
 
