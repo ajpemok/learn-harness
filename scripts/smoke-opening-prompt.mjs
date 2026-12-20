@@ -62,6 +62,8 @@ try {
 		args: ["--disable-background-networking", "--disable-sync", "--no-first-run", "--disable-default-apps"],
 	});
 	page = await browser.newPage();
+	// Keep the sidebar links visible for the navigation checks.
+	await page.setViewport({ width: 1280, height: 900 });
 	page.setDefaultTimeout(45000);
 	page.on("pageerror", err => errors.push(err.message));
 	const model = { id: "synthetic", name: "Synthetic (no calls)", provider: "fixture", input: ["text"], reasoning: false, supportedLevels: ["off"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 };
@@ -157,7 +159,10 @@ try {
 		}
 	}
 	// The old long-query mechanism really is rejected by this isolated Node server.
-	const oldResponse = await fetch(`${origin}${new URL(page.url()).pathname}?prompt=${encodeURIComponent(long)}`);
+	// Exceed Node's 16 KiB header limit without resetting a large write on Windows.
+	const oldQuery = encodeURIComponent(long.slice(0, 9000));
+	assert.ok(oldQuery.length > 16 * 1024);
+	const oldResponse = await fetch(`${origin}${new URL(page.url()).pathname}?prompt=${oldQuery}`);
 	assert.equal(oldResponse.status, 431); await oldResponse.text();
 	checks.push("old long-query request returned431 (browser-shell blank appearance not asserted)");
 
